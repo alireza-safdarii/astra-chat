@@ -1935,6 +1935,11 @@ export default function App() {
 
       <AdminDashboardModal
         isOpen={showAdminDashboard}
+        joinedRooms={joinedRooms}
+        publicRooms={publicRooms}
+        currentUsername={username}
+        currentSocketId={socketId}
+        isServerless={isServerless}
         onClose={() => {
           setShowAdminDashboard(false);
           const hash = (window.location.hash || '').toLowerCase();

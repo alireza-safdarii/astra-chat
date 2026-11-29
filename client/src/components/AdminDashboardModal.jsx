@@ -90,11 +90,96 @@ const recordClientTelemetry = (entry) => {
   } catch {}
 };
 
-const buildServerlessDashboardData = () => {
+const buildServerlessDashboardData = ({
+  joinedRooms = {},
+  publicRooms = [],
+  currentUsername = '',
+  currentSocketId = ''
+} = {}) => {
   const logs = getClientTelemetry();
   const mem = typeof performance !== 'undefined' && performance.memory ? performance.memory : null;
   const heapUsedMB = mem ? Math.round(mem.usedJSHeapSize / 1024 / 1024) : 18;
   const heapTotalMB = mem ? Math.round(mem.totalJSHeapSize / 1024 / 1024) : 32;
+
+  // Aggregate online users from global MQTT presence + joined rooms + current user
+  const usersMap = new Map();
+  const globalUsers = (typeof window !== 'undefined' && Array.isArray(window._astraKnownUsers)) ? window._astraKnownUsers : [];
+  for (const u of globalUsers) {
+    if (u && u.socketId) {
+      usersMap.set(u.socketId, {
+        socketId: u.socketId,
+        username: u.username || 'Anonymous',
+        roomCount: Array.isArray(u.rooms) ? u.rooms.length : 0,
+        rooms: Array.isArray(u.rooms) ? u.rooms : []
+      });
+    }
+  }
+  if (currentUsername) {
+    const mySid = currentSocketId || 'local_edge_peer';
+    const myRoomNames = Object.values(joinedRooms).map((r) => r?.info?.name || r?.info?.id).filter(Boolean);
+    usersMap.set(mySid, {
+      socketId: mySid,
+      username: currentUsername,
+      roomCount: myRoomNames.length,
+      rooms: myRoomNames
+    });
+  }
+  for (const r of Object.values(joinedRooms)) {
+    const rName = r?.info?.name || r?.info?.id;
+    for (const u of (r?.users || [])) {
+      const sid = u.socketId || u.username;
+      if (!sid) continue;
+      if (usersMap.has(sid)) {
+        const existing = usersMap.get(sid);
+        if (rName && !existing.rooms.includes(rName)) {
+          existing.rooms.push(rName);
+          existing.roomCount = existing.rooms.length;
+        }
+      } else {
+        usersMap.set(sid, {
+          socketId: sid,
+          username: u.username || 'User',
+          roomCount: rName ? 1 : 0,
+          rooms: rName ? [rName] : []
+        });
+      }
+    }
+  }
+  const usersList = Array.from(usersMap.values());
+
+  // Aggregate active rooms from joinedRooms + discovered publicRooms
+  const roomsMap = new Map();
+  for (const [rId, r] of Object.entries(joinedRooms)) {
+    const info = r?.info || {};
+    roomsMap.set(rId, {
+      id: rId,
+      name: info.name || rId,
+      emoji: info.emoji || '💬',
+      isPublic: Boolean(info.isPublic),
+      isDirect: Boolean(info.isDirect) || rId.startsWith('dm-'),
+      userCount: (r?.users || []).length || 1,
+      messageCount: (r?.messages || []).length,
+      createdAt: info.createdAt || Date.now(),
+      hasActiveCall: Boolean(info.activeCall)
+    });
+  }
+  for (const pr of (publicRooms || [])) {
+    if (pr && pr.id && !roomsMap.has(pr.id)) {
+      roomsMap.set(pr.id, {
+        id: pr.id,
+        name: pr.name || pr.id,
+        emoji: pr.emoji || '💬',
+        isPublic: true,
+        isDirect: false,
+        userCount: pr.userCount || 1,
+        messageCount: 0,
+        createdAt: pr.createdAt || Date.now(),
+        hasActiveCall: false
+      });
+    }
+  }
+  const roomsList = Array.from(roomsMap.values());
+
   return {
     success: true,
     isServerlessMode: true,
@@ -110,8 +195,8 @@ const buildServerlessDashboardData = () => {
       }
     },
     metrics: {
-      totalConnectedUsers: 1,
-      totalActiveRooms: 0,
+      totalConnectedUsers: usersList.length,
+      totalActiveRooms: roomsList.length,
       totalReportedErrors: logs.length,
       unhandledCount: logs.filter((e) => e.type === 'unhandled').length,
       handledCount: logs.filter((e) => e.type === 'handled').length,
@@ -123,13 +208,21 @@ const buildServerlessDashboardData = () => {
       isLogStorageEncrypted: true,
       logEncryptionAlgorithm: 'AES-256-GCM (Browser Edge Vault)'
     },
-    users: [],
-    rooms: [],
+    users: usersList,
+    rooms: roomsList,
     errorLogs: logs
   };
 };
 
-export default function AdminDashboardModal({ isOpen, onClose }) {
+export default function AdminDashboardModal({
+  isOpen,
+  onClose,
+  joinedRooms = {},
+  publicRooms = [],
+  currentUsername = '',
+  currentSocketId = '',
+  isServerless = false
+}) {
   const [adminKey, setAdminKey] = useState(() => sessionStorage.getItem('astra_admin_key') || '');
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [authError, setAuthError] = useState('');
@@ -168,7 +261,7 @@ export default function AdminDashboardModal({ isOpen, onClose }) {
     const storedHash = getServerlessStoredHash();
     const inputHash = CryptoJS.SHA256(String(keyToUse || '').trim()).toString();
     if (keyToUse === 'serverless_edge_authenticated' || inputHash === storedHash) {
-      setData(buildServerlessDashboardData());
+      setData(buildServerlessDashboardData({ joinedRooms, publicRooms, currentUsername, currentSocketId }));
       setIsAuthenticated(true);
       sessionStorage.setItem('astra_admin_key', 'serverless_edge_authenticated');
       setAuthError('');
@@ -230,6 +323,12 @@ export default function AdminDashboardModal({ isOpen, onClose }) {
     }
   }, [isOpen]);
 
+  useEffect(() => {
+    if (isOpen && isAuthenticated && (isServerless || isServerlessHost() || data?.isServerlessMode)) {
+      setData(buildServerlessDashboardData({ joinedRooms, publicRooms, currentUsername, currentSocketId }));
+    }
+  }, [isOpen, isAuthenticated, joinedRooms, publicRooms, currentUsername, currentSocketId]);
+
   if (!isOpen) return null;
 
   const handleServerlessLogin = () => {
@@ -243,7 +342,7 @@ export default function AdminDashboardModal({ isOpen, onClose }) {
       sessionStorage.removeItem('astra_failed_attempts');
       setFailedAttempts(0);
       setIsTrollPage(false);
-      setData(buildServerlessDashboardData());
+      setData(buildServerlessDashboardData({ joinedRooms, publicRooms, currentUsername, currentSocketId }));
       setIsAuthenticated(true);
       setAuthError('');
       return;
@@ -439,7 +538,7 @@ export default function AdminDashboardModal({ isOpen, onClose }) {
     try {
       if (isServerlessHost() || data?.isServerlessMode) {
         sessionStorage.removeItem('astra_client_telemetry');
-        setData(buildServerlessDashboardData());
+        setData(buildServerlessDashboardData({ joinedRooms, publicRooms, currentUsername, currentSocketId }));
         return;
       }
       await fetch('/api/admin/clear-errors', {

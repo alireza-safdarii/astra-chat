@@ -78,6 +78,7 @@ export class ServerlessSignalingTransport {
     this.heartbeatInterval = null;
     this.activeRooms = new Map(); // roomId -> { roomData, peers: Map(peerId -> { lastSeen, username }) }
     this.knownPublicRooms = new Map();
+    this.knownOnlineUsers = new Map(); // socketId -> { socketId, username, rooms, lastSeen }
 
     this.connect();
   }
@@ -164,7 +165,7 @@ export class ServerlessSignalingTransport {
     }
   }
 
-  publish(topic, messageObj) {
+  publish(topic, messageObj, retain = false) {
     const payloadStr = typeof messageObj === 'string' ? messageObj : JSON.stringify(messageObj);
     const enc = new TextEncoder();
     const topicBytes = enc.encode(topic);
@@ -177,15 +178,13 @@ export class ServerlessSignalingTransport {
 
     const remaining = [...varHeader, ...payloadBytes];
     const remLenBytes = encodeRemainingLength(remaining.length);
-    const packet = new Uint8Array([0x30, ...remLenBytes, ...remaining]); // QoS 0
+    const headerByte = retain ? 0x31 : 0x30; // QoS 0, optional RETAIN
+    const packet = new Uint8Array([headerByte, ...remLenBytes, ...remaining]);
 
     this.sendRaw(packet);
   }
 
-  subscribe(topic) {
-    if (this.subscriptions.has(topic)) return;
-    this.subscriptions.add(topic);
-
+  sendSubscribePacket(topic) {
     if (!this.connected) return;
 
     const enc = new TextEncoder();
@@ -204,6 +203,14 @@ export class ServerlessSignalingTransport {
     const packet = new Uint8Array([0x82, ...remLenBytes, ...remaining]);
 
     this.sendRaw(packet);
+  }
+
+  subscribe(topic) {
+    const already = this.subscriptions.has(topic);
+    this.subscriptions.add(topic);
+    if (!already && this.connected) {
+      this.sendSubscribePacket(topic);
+    }
   }
 
   unsubscribe(topic) {
@@ -251,11 +258,16 @@ export class ServerlessSignalingTransport {
         this.connected = true;
         console.log(`[ServerlessTransport] Connected to broker successfully! Peer ID: ${this.id}`);
 
-        // Re-subscribe all topics
+        // Re-subscribe all topics (always send actual SUBSCRIBE packets on connect!)
         this.subscriptions.add(`astra/peer/${this.id}/#`);
-        this.subscriptions.add('astra/public/rooms');
+        this.subscriptions.add('astra/public/rooms/#');
+        this.subscriptions.add('astra/users/online/#');
         for (const topic of this.subscriptions) {
-          this.subscribe(topic);
+          this.sendSubscribePacket(topic);
+        }
+
+        if (this.username && this.username !== 'Anonymous') {
+          this.announceOnlinePresence();
         }
 
         this.startTimers();
@@ -324,6 +336,16 @@ export class ServerlessSignalingTransport {
               }))
             });
           }
+        }
+      } else if (sub === 'dm') {
+        const senderSid = data.senderSocketId || data.sender?.socketId;
+        if (senderSid !== this.id) {
+          const normalized = {
+            ...data,
+            sender: typeof data.sender === 'object' && data.sender !== null ? data.sender.username : data.sender,
+            senderSocketId: senderSid
+          };
+          this.emitLocal('new-message', normalized);
         }
       }
       return;
@@ -482,8 +504,36 @@ export class ServerlessSignalingTransport {
       return;
     }
 
-    // 3. Public Rooms Channel
-    if (topic === 'astra/public/rooms') {
+    // 3. Global Online Users Presence Channel
+    if (topic.startsWith('astra/users/online/')) {
+      const peerSid = topic.replace('astra/users/online/', '');
+      if (!data || typeof data !== 'object' || data.offline) {
+        this.knownOnlineUsers.delete(peerSid);
+      } else if (data.socketId && data.username) {
+        this.knownOnlineUsers.set(data.socketId, {
+          socketId: data.socketId,
+          username: data.username,
+          rooms: Array.isArray(data.rooms) ? data.rooms : [],
+          lastSeen: Date.now()
+        });
+      }
+      if (typeof window !== 'undefined') {
+        window._astraKnownUsers = Array.from(this.knownOnlineUsers.values());
+      }
+      return;
+    }
+
+    // 4. Public Rooms Channel (supports retained per-room topics & legacy single topic)
+    if (topic === 'astra/public/rooms' || topic.startsWith('astra/public/rooms/')) {
+      if (!data || typeof data !== 'object' || data.deleted) {
+        const deletedRoomId = data?.roomId || topic.replace('astra/public/rooms/', '');
+        if (deletedRoomId && this.knownPublicRooms.has(deletedRoomId)) {
+          this.knownPublicRooms.delete(deletedRoomId);
+          this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
+        }
+        return;
+      }
+
       if (data && data.roomId) {
         const existing = this.knownPublicRooms.get(data.roomId) || {};
         this.knownPublicRooms.set(data.roomId, {
@@ -504,6 +554,21 @@ export class ServerlessSignalingTransport {
     }
   }
 
+  announceOnlinePresence() {
+    if (!this.connected || !this.username || this.username === 'Anonymous') return;
+    const payload = {
+      socketId: this.id,
+      username: this.username,
+      rooms: Array.from(this.activeRooms.keys()),
+      lastSeen: Date.now()
+    };
+    this.knownOnlineUsers.set(this.id, payload);
+    if (typeof window !== 'undefined') {
+      window._astraKnownUsers = Array.from(this.knownOnlineUsers.values());
+    }
+    this.publish(`astra/users/online/${this.id}`, payload, true);
+  }
+
   startTimers() {
     this.cleanupTimers();
 
@@ -517,6 +582,20 @@ export class ServerlessSignalingTransport {
     // 2. Room Presence Heartbeat & Peer Garbage Collector every 10 seconds
     this.heartbeatInterval = setInterval(() => {
       const now = Date.now();
+
+      // Announce online user presence globally
+      this.announceOnlinePresence();
+
+      // Garbage collect offline users (> 60s without heartbeat)
+      for (const [sid, u] of this.knownOnlineUsers.entries()) {
+        if (sid !== this.id && now - (u.lastSeen || 0) > 60000) {
+          this.knownOnlineUsers.delete(sid);
+        }
+      }
+      if (typeof window !== 'undefined') {
+        window._astraKnownUsers = Array.from(this.knownOnlineUsers.values());
+      }
+
       for (const [roomId, room] of this.activeRooms.entries()) {
         // Send heartbeat
         this.publish(`astra/room/${roomId}/heartbeat`, {
@@ -524,9 +603,9 @@ export class ServerlessSignalingTransport {
           username: this.username
         });
 
-        // Announce public room periodically
+        // Announce public room periodically (retained so newcomers see it immediately)
         if (!room.roomData.isPrivate) {
-          this.publish('astra/public/rooms', {
+          this.publish(`astra/public/rooms/${roomId}`, {
             roomId,
             name: room.roomData.name,
             emoji: room.roomData.emoji || '💬',
@@ -534,7 +613,7 @@ export class ServerlessSignalingTransport {
             publicKey: room.roomData.publicKey || null,
             userCount: room.peers.size + 1,
             createdAt: room.roomData.createdAt
-          });
+          }, true);
         }
 
         // Garbage collect silent peers (no ping for 35s)
@@ -606,6 +685,7 @@ export class ServerlessSignalingTransport {
   async handleEmit(event, data = {}) {
     if (event === 'set-username') {
       this.username = data.username || this.username;
+      this.announceOnlinePresence();
       return { success: true, username: this.username };
     }
 
@@ -640,7 +720,7 @@ export class ServerlessSignalingTransport {
       });
 
       if (isPublic) {
-        this.knownPublicRooms.set(roomId, {
+        const publicMeta = {
           id: roomId,
           name: room.name,
           emoji: room.emoji,
@@ -651,9 +731,10 @@ export class ServerlessSignalingTransport {
           userCount: 1,
           createdAt: room.createdAt,
           lastAnnounced: Date.now()
-        });
+        };
+        this.knownPublicRooms.set(roomId, publicMeta);
         this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
-        this.publish('astra/public/rooms', {
+        this.publish(`astra/public/rooms/${roomId}`, {
           roomId,
           name: room.name,
           emoji: room.emoji,
@@ -661,27 +742,35 @@ export class ServerlessSignalingTransport {
           publicKey: room.publicKey,
           userCount: 1,
           createdAt: room.createdAt
-        });
+        }, true);
       }
 
+      this.announceOnlinePresence();
       const creatorUser = { socketId: this.id, username: this.username, isAdmin: true, isHost: true };
       return { success: true, room, user: creatorUser };
     }
 
     if (event === 'join-room') {
       const roomId = data.roomId;
+      const knownMeta = this.knownPublicRooms.get(roomId);
       let room = this.activeRooms.get(roomId)?.roomData;
       if (!room) {
+        const isDirect = Boolean(data.isDirect) || roomId.startsWith('dm-');
         room = {
           id: roomId,
-          name: roomId,
-          isPrivate: false,
-          isPublic: true,
+          name: knownMeta?.name || (isDirect && data.targetUser ? `@${data.targetUser}` : roomId),
+          emoji: knownMeta?.emoji || '💬',
+          isDirect,
+          targetUser: data.targetUser || null,
+          isPrivate: isDirect || !knownMeta,
+          isPublic: !isDirect && Boolean(knownMeta),
           hostId: null,
-          createdAt: Date.now(),
+          createdAt: knownMeta?.createdAt || Date.now(),
           members: [{ socketId: this.id, username: this.username, isHost: false, isAdmin: false }]
         };
         this.activeRooms.set(roomId, { roomData: room, peers: new Map() });
+      } else if (data.targetUser && !room.targetUser) {
+        room.targetUser = data.targetUser;
       }
 
       this.subscribe(`astra/room/${roomId}/#`);
@@ -691,6 +780,8 @@ export class ServerlessSignalingTransport {
         type: 'user-joined',
         user: { socketId: this.id, username: this.username, isHost: false }
       });
+
+      this.announceOnlinePresence();
 
       const userList = [
         { socketId: this.id, username: this.username, isHost: room.hostId === this.id, isAdmin: room.hostId === this.id },
@@ -707,6 +798,9 @@ export class ServerlessSignalingTransport {
         room: {
           id: roomId,
           name: room.name,
+          emoji: room.emoji || '💬',
+          isDirect: Boolean(room.isDirect),
+          targetUser: room.targetUser || null,
           isPrivate: room.isPrivate,
           isPublic: !room.isPrivate,
           users: userList,
@@ -727,6 +821,7 @@ export class ServerlessSignalingTransport {
       });
       this.unsubscribe(`astra/room/${roomId}/#`);
       this.activeRooms.delete(roomId);
+      this.announceOnlinePresence();
       return { success: true };
     }
 
@@ -744,6 +839,39 @@ export class ServerlessSignalingTransport {
       };
 
       this.publish(`astra/room/${roomId}/messages`, message);
+
+      // Direct Message (DM) Delivery: also push directly to target user's personal peer topic
+      // so the recipient receives it immediately even if they haven't opened the DM yet!
+      if (roomId && roomId.startsWith('dm-')) {
+        const roomData = this.activeRooms.get(roomId)?.roomData;
+        let targetName = roomData?.targetUser;
+        if (!targetName) {
+          // Parse dm-<u1>-<u2>
+          const parts = roomId.slice(3).split('-');
+          const myLower = (this.username || '').toLowerCase();
+          targetName = parts.find((p) => p.toLowerCase() !== myLower) || parts[0];
+        }
+        if (targetName) {
+          const targetLower = targetName.toLowerCase();
+          const sentToSockets = new Set();
+          for (const [sid, u] of this.knownOnlineUsers.entries()) {
+            if (sid !== this.id && u.username && u.username.toLowerCase() === targetLower) {
+              sentToSockets.add(sid);
+              this.publish(`astra/peer/${sid}/dm`, message);
+            }
+          }
+          // Fallback scan of activeRooms peers if not yet in knownOnlineUsers
+          for (const r of this.activeRooms.values()) {
+            for (const [sid, p] of r.peers.entries()) {
+              if (sid !== this.id && !sentToSockets.has(sid) && p.username && p.username.toLowerCase() === targetLower) {
+                sentToSockets.add(sid);
+                this.publish(`astra/peer/${sid}/dm`, message);
+              }
+            }
+          }
+        }
+      }
+
       // Dispatch locally immediately so sender doesn't wait
       this.emitLocal('new-message', message);
       return { success: true, id: message.id, timestamp: message.timestamp };
@@ -792,6 +920,12 @@ export class ServerlessSignalingTransport {
     if (event === 'delete-room') {
       const { roomId } = data;
       this.publish(`astra/room/${roomId}/deleted`, { roomId });
+      if (this.knownPublicRooms.has(roomId)) {
+        this.knownPublicRooms.delete(roomId);
+        this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
+        this.publish(`astra/public/rooms/${roomId}`, '', true); // Clear retained topic
+      }
+      this.activeRooms.delete(roomId);
       return { success: true };
     }
 
