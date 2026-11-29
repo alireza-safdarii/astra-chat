@@ -483,6 +483,14 @@ export function useWebRTC(socket, emitWithAck) {
   const startOrJoinCall = useCallback(
     async ({ roomId, isVideo = false, username }) => {
       try {
+        // Stop any stale tracks if user clicked twice
+        if (localStreamRef.current) {
+          try {
+            localStreamRef.current.getTracks().forEach((t) => t.stop());
+          } catch (e) {}
+          localStreamRef.current = null;
+        }
+
         callRoomIdRef.current = roomId;
         isInCallRef.current = true;
 
@@ -499,6 +507,13 @@ export function useWebRTC(socket, emitWithAck) {
         };
 
         const stream = await safeGetUserMedia(constraints);
+
+        // Guard: if user left/cancelled while awaiting mic permission
+        if (!isInCallRef.current || callRoomIdRef.current !== roomId) {
+          stream.getTracks().forEach((t) => t.stop());
+          return null;
+        }
+
         localStreamRef.current = stream;
         setLocalStream(stream);
         setIsVideoOn(Boolean(isVideo));
@@ -518,6 +533,13 @@ export function useWebRTC(socket, emitWithAck) {
 
         // Join call on server
         const res = await emitWithAck('join-call', { roomId, isVideo: Boolean(isVideo) });
+
+        // Guard: if user hung up while join-call signaling was in-flight
+        if (!isInCallRef.current || callRoomIdRef.current !== roomId) {
+          stream.getTracks().forEach((t) => t.stop());
+          emitWithAck('leave-call', { roomId }).catch(() => {});
+          return null;
+        }
 
         // Connect to any existing participants via P2P Mesh
         if (res && res.existingParticipants && res.existingParticipants.length > 0) {
@@ -854,7 +876,7 @@ export function useWebRTC(socket, emitWithAck) {
    */
   const switchDevice = useCallback(
     async (kind, deviceId) => {
-      if (kind === 'audio') {
+      if (kind === 'audio' || kind === 'audioinput') {
         setSelectedAudioDevice(deviceId);
         if (localStreamRef.current) {
           try {
@@ -878,7 +900,7 @@ export function useWebRTC(socket, emitWithAck) {
             console.warn('Failed to switch audio device:', e);
           }
         }
-      } else if (kind === 'video') {
+      } else if (kind === 'video' || kind === 'videoinput') {
         setSelectedVideoDevice(deviceId);
         if (localStreamRef.current && isVideoOn) {
           try {

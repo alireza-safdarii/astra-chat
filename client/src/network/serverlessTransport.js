@@ -70,6 +70,8 @@ export class ServerlessSignalingTransport {
     this.id = `peer_${Math.random().toString(36).substring(2, 9)}_${Date.now().toString(36)}`;
     this.username = 'Anonymous';
     this.connected = false;
+    this.manuallyDisconnected = false;
+    this.reconnectTimer = null;
     this.isServerless = true;
     this.eventListeners = new Map(); // event -> Set(callbacks)
     this.subscriptions = new Set();
@@ -89,6 +91,7 @@ export class ServerlessSignalingTransport {
   }
 
   connect() {
+    if (this.manuallyDisconnected) return;
     if (this.ws && (this.ws.readyState === WebSocket.CONNECTING || this.ws.readyState === WebSocket.OPEN)) {
       return;
     }
@@ -101,10 +104,15 @@ export class ServerlessSignalingTransport {
       this.ws.binaryType = 'arraybuffer';
 
       this.ws.onopen = () => {
+        if (this.manuallyDisconnected) {
+          this.ws?.close();
+          return;
+        }
         this.sendConnectPacket();
       };
 
       this.ws.onmessage = (event) => {
+        if (this.manuallyDisconnected) return;
         this.handleSocketData(event.data);
       };
 
@@ -115,20 +123,27 @@ export class ServerlessSignalingTransport {
         if (wasConnected) {
           this.emitLocal('disconnect', 'transport close');
         }
+        if (this.manuallyDisconnected) return;
         // Auto-failover to next broker after 3s
-        setTimeout(() => {
+        if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = setTimeout(() => {
+          if (this.manuallyDisconnected) return;
           this.brokerIndex++;
           this.connect();
         }, 3000);
       };
 
       this.ws.onerror = (err) => {
+        if (this.manuallyDisconnected) return;
         console.warn(`[ServerlessTransport] Broker connection error at ${url}:`, err);
         this.ws?.close();
       };
     } catch (e) {
+      if (this.manuallyDisconnected) return;
       console.error('[ServerlessTransport] Failed to initialize WebSocket:', e);
-      setTimeout(() => {
+      if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = setTimeout(() => {
+        if (this.manuallyDisconnected) return;
         this.brokerIndex++;
         this.connect();
       }, 3000);
@@ -327,14 +342,33 @@ export class ServerlessSignalingTransport {
               isHost: Boolean(data.user.isHost),
               lastSeen: Date.now()
             });
-            this.emitLocal('user-joined', {
-              user: data.user,
-              roomMembers: Array.from(room.peers.entries()).map(([sid, p]) => ({
+            const usersList = [
+              { socketId: this.id, username: this.username, isHost: room.roomData.hostId === this.id, isAdmin: room.roomData.hostId === this.id },
+              ...Array.from(room.peers.entries()).map(([sid, p]) => ({
                 socketId: sid,
                 username: p.username,
-                isHost: p.isHost
+                isHost: p.isHost,
+                isAdmin: p.isHost
               }))
+            ];
+            this.emitLocal('user-joined', {
+              roomId: data.roomId,
+              user: data.user,
+              users: usersList,
+              roomMembers: usersList
             });
+            if (data.inCall) {
+              room.activeCallParticipants = room.activeCallParticipants || new Map();
+              room.activeCallParticipants.set(data.user.socketId, {
+                socketId: data.user.socketId,
+                username: data.user.username
+              });
+              const callParts = Array.from(room.activeCallParticipants.values());
+              this.emitLocal('call-started', {
+                roomId: data.roomId,
+                call: { participantCount: callParts.length, participants: callParts }
+              });
+            }
           }
         }
       } else if (sub === 'dm') {
@@ -351,6 +385,10 @@ export class ServerlessSignalingTransport {
         if (data.type === 'call-started') {
           this.emitLocal('call-started', { roomId: data.roomId, call: data.call });
         } else if (data.type === 'call-ended') {
+          const room = this.activeRooms.get(data.roomId);
+          if (room && room.activeCallParticipants) {
+            room.activeCallParticipants.clear();
+          }
           this.emitLocal('call-ended', { roomId: data.roomId });
         } else if (data.type === 'user-left-call') {
           this.emitLocal('user-left-call', {
@@ -384,33 +422,60 @@ export class ServerlessSignalingTransport {
               this.publish(`astra/peer/${data.user.socketId}/presence`, {
                 type: 'presence-welcome',
                 roomId,
+                inCall: this.currentCallRoomId === roomId,
                 user: {
                   socketId: this.id,
                   username: this.username,
                   isHost: room.roomData.hostId === this.id
                 }
               });
-              this.emitLocal('user-joined', {
-                user: data.user,
-                roomMembers: Array.from(room.peers.entries()).map(([sid, p]) => ({
+              const usersList = [
+                { socketId: this.id, username: this.username, isHost: room.roomData.hostId === this.id, isAdmin: room.roomData.hostId === this.id },
+                ...Array.from(room.peers.entries()).map(([sid, p]) => ({
                   socketId: sid,
                   username: p.username,
-                  isHost: p.isHost
+                  isHost: p.isHost,
+                  isAdmin: p.isHost
                 }))
+              ];
+              this.emitLocal('user-joined', {
+                roomId,
+                user: data.user,
+                users: usersList,
+                roomMembers: usersList
               });
             }
           }
         } else if (data.type === 'user-left') {
           if (room && room.peers.has(data.socketId)) {
             room.peers.delete(data.socketId);
-            this.emitLocal('user-left', {
-              user: { socketId: data.socketId, username: data.username },
-              roomMembers: Array.from(room.peers.entries()).map(([sid, p]) => ({
+            const usersList = [
+              { socketId: this.id, username: this.username, isHost: room.roomData.hostId === this.id, isAdmin: room.roomData.hostId === this.id },
+              ...Array.from(room.peers.entries()).map(([sid, p]) => ({
                 socketId: sid,
                 username: p.username,
-                isHost: p.isHost
+                isHost: p.isHost,
+                isAdmin: p.isHost
               }))
+            ];
+            this.emitLocal('user-left', {
+              roomId,
+              leavingUser: { socketId: data.socketId, username: data.username },
+              remainingUsers: usersList,
+              roomMembers: usersList
             });
+            if (room.activeCallParticipants?.has(data.socketId)) {
+              room.activeCallParticipants.delete(data.socketId);
+              const remainingParticipants = Array.from(room.activeCallParticipants.values());
+              this.emitLocal('user-left-call', {
+                roomId,
+                leftUser: { socketId: data.socketId, username: data.username },
+                remainingParticipants
+              });
+              if (remainingParticipants.length === 0) {
+                this.emitLocal('call-ended', { roomId });
+              }
+            }
           }
         }
       } else if (channel === 'messages') {
@@ -810,21 +875,32 @@ export class ServerlessSignalingTransport {
       let room = this.activeRooms.get(roomId)?.roomData;
       if (!room) {
         const isDirect = Boolean(data.isDirect) || roomId.startsWith('dm-');
+        const isPublicRoom = !isDirect && (Boolean(knownMeta) || Boolean(data.isPublic));
         room = {
           id: roomId,
-          name: knownMeta?.name || (isDirect && data.targetUser ? `@${data.targetUser}` : roomId),
-          emoji: knownMeta?.emoji || '💬',
+          name: knownMeta?.name || data.name || (isDirect && data.targetUser ? `@${data.targetUser}` : roomId),
+          emoji: knownMeta?.emoji || data.emoji || '💬',
           isDirect,
           targetUser: data.targetUser || null,
-          isPrivate: isDirect || !knownMeta,
-          isPublic: !isDirect && Boolean(knownMeta),
+          isPrivate: isDirect || !isPublicRoom,
+          isPublic: isPublicRoom,
+          hasPassphrase: Boolean(knownMeta?.hasPassphrase || data.hasPassphrase),
+          publicKey: knownMeta?.publicKey || data.publicKey || null,
           hostId: null,
           createdAt: knownMeta?.createdAt || Date.now(),
           members: [{ socketId: this.id, username: this.username, isHost: false, isAdmin: false }]
         };
         this.activeRooms.set(roomId, { roomData: room, peers: new Map() });
-      } else if (data.targetUser && !room.targetUser) {
-        room.targetUser = data.targetUser;
+      } else {
+        if (data.targetUser && !room.targetUser) {
+          room.targetUser = data.targetUser;
+        }
+        if (knownMeta) {
+          room.isPublic = !room.isDirect;
+          room.isPrivate = Boolean(room.isDirect);
+          room.hasPassphrase = Boolean(room.hasPassphrase || knownMeta.hasPassphrase);
+          room.publicKey = room.publicKey || knownMeta.publicKey || null;
+        }
       }
 
       this.subscribe(`astra/room/${roomId}/#`);
@@ -855,8 +931,10 @@ export class ServerlessSignalingTransport {
           emoji: room.emoji || '💬',
           isDirect: Boolean(room.isDirect),
           targetUser: room.targetUser || null,
-          isPrivate: room.isPrivate,
-          isPublic: !room.isPrivate,
+          isPrivate: Boolean(room.isPrivate),
+          isPublic: Boolean(room.isPublic ?? !room.isPrivate),
+          hasPassphrase: Boolean(room.hasPassphrase),
+          publicKey: room.publicKey || knownMeta?.publicKey || null,
           users: userList,
           members: userList
         },
@@ -868,6 +946,15 @@ export class ServerlessSignalingTransport {
 
     if (event === 'leave-room') {
       const { roomId } = data;
+      const roomEntry = this.activeRooms.get(roomId);
+      const roomData = roomEntry?.roomData;
+      const existingMeta = this.knownPublicRooms.get(roomId);
+      const isPublicRoom = Boolean(
+        !roomData?.isDirect &&
+        !roomId.startsWith('dm-') &&
+        (roomData?.isPublic || existingMeta || (roomData && !roomData.isPrivate))
+      );
+
       if (this.currentCallRoomId === roomId) {
         await this.handleEmit('leave-call', { roomId });
       }
@@ -878,6 +965,36 @@ export class ServerlessSignalingTransport {
       });
       this.unsubscribe(`astra/room/${roomId}/#`);
       this.activeRooms.delete(roomId);
+
+      // Keep public rooms listed in Explore with accurate remaining user count so users can leave and re-join anytime
+      if (isPublicRoom) {
+        const peerCount = roomEntry?.peers?.size || 0;
+        const publicMeta = {
+          id: roomId,
+          roomId,
+          name: roomData?.name || existingMeta?.name || roomId,
+          emoji: roomData?.emoji || existingMeta?.emoji || '💬',
+          isPrivate: false,
+          isPublic: true,
+          hasPassphrase: Boolean(roomData?.hasPassphrase ?? existingMeta?.hasPassphrase),
+          publicKey: roomData?.publicKey || existingMeta?.publicKey || null,
+          userCount: peerCount,
+          createdAt: roomData?.createdAt || existingMeta?.createdAt || Date.now(),
+          lastAnnounced: Date.now()
+        };
+        this.knownPublicRooms.set(roomId, publicMeta);
+        this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
+        this.publish(`astra/public/rooms/${roomId}`, {
+          roomId: publicMeta.roomId,
+          name: publicMeta.name,
+          emoji: publicMeta.emoji,
+          hasPassphrase: publicMeta.hasPassphrase,
+          publicKey: publicMeta.publicKey,
+          userCount: publicMeta.userCount,
+          createdAt: publicMeta.createdAt
+        }, true);
+      }
+
       this.announceOnlinePresence();
       return { success: true };
     }
@@ -1065,46 +1182,55 @@ export class ServerlessSignalingTransport {
     }
 
     if (event === 'leave-call') {
-      const { roomId } = data;
+      const targetRoomId = data?.roomId || this.currentCallRoomId;
       this.currentCallRoomId = null;
+      if (!targetRoomId) {
+        return { success: true };
+      }
 
-      let room = this.activeRooms.get(roomId);
+      let room = this.activeRooms.get(targetRoomId);
       let remainingParticipants = [];
+      const isDirectCall = Boolean(room?.roomData?.isDirect) || targetRoomId.startsWith('dm-');
       if (room && room.activeCallParticipants) {
-        room.activeCallParticipants.delete(this.id);
-        for (const [pid, p] of room.activeCallParticipants.entries()) {
-          if (p.username === this.username) {
-            room.activeCallParticipants.delete(pid);
+        if (isDirectCall) {
+          room.activeCallParticipants.clear();
+          remainingParticipants = [];
+        } else {
+          room.activeCallParticipants.delete(this.id);
+          for (const [pid, p] of room.activeCallParticipants.entries()) {
+            if (p.username === this.username) {
+              room.activeCallParticipants.delete(pid);
+            }
           }
+          remainingParticipants = Array.from(room.activeCallParticipants.values());
         }
-        remainingParticipants = Array.from(room.activeCallParticipants.values());
       }
 
       const leftUser = { socketId: this.id, username: this.username };
-      this.publish(`astra/room/${roomId}/call-events`, {
+      this.publish(`astra/room/${targetRoomId}/call-events`, {
         type: 'user-left-call',
-        roomId,
+        roomId: targetRoomId,
         leftUser
       });
-      this.emitLocal('user-left-call', { roomId, leftUser, remainingParticipants });
+      this.emitLocal('user-left-call', { roomId: targetRoomId, leftUser, remainingParticipants });
 
       if (remainingParticipants.length === 0) {
-        this.publish(`astra/room/${roomId}/call-events`, {
+        this.publish(`astra/room/${targetRoomId}/call-events`, {
           type: 'call-ended',
-          roomId,
+          roomId: targetRoomId,
           endedBy: this.id
         });
-        this.emitLocal('call-ended', { roomId });
+        this.emitLocal('call-ended', { roomId: targetRoomId });
 
-        if (roomId && roomId.startsWith('dm-')) {
-          const parts = roomId.slice(3).split('-');
+        if (targetRoomId.startsWith('dm-')) {
+          const parts = targetRoomId.slice(3).split('-');
           const myLower = (this.username || '').toLowerCase();
           const targetName = room?.roomData?.targetUser || parts.find((p) => p.toLowerCase() !== myLower);
           if (targetName) {
             const targetLower = targetName.toLowerCase();
             for (const [sid, u] of this.knownOnlineUsers.entries()) {
               if (sid !== this.id && u.username && u.username.toLowerCase() === targetLower) {
-                this.publish(`astra/peer/${sid}/dm-call`, { type: 'call-ended', roomId });
+                this.publish(`astra/peer/${sid}/dm-call`, { type: 'call-ended', roomId: targetRoomId });
               }
             }
           }
@@ -1169,9 +1295,18 @@ export class ServerlessSignalingTransport {
   }
 
   disconnect() {
+    this.manuallyDisconnected = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.cleanupTimers();
     if (this.ws) {
-      this.ws.close();
+      try {
+        this.ws.onclose = null;
+        this.ws.onerror = null;
+        this.ws.close();
+      } catch (e) {}
       this.ws = null;
     }
     this.connected = false;

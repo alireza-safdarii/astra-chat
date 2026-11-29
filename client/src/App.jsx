@@ -859,10 +859,29 @@ export default function App() {
           });
         }
 
+        let updatedActiveCall = roomData.info?.activeCall || null;
+        if (updatedActiveCall && leavingUser) {
+          const remainingCallParticipants = (updatedActiveCall.participants || []).filter(
+            (p) => p.socketId !== leavingUser.socketId && p.username !== leavingUser.username
+          );
+          if (remainingCallParticipants.length === 0 || roomData.info?.isDirect) {
+            updatedActiveCall = null;
+          } else {
+            updatedActiveCall = {
+              ...updatedActiveCall,
+              participants: remainingCallParticipants
+            };
+          }
+        }
+
         return {
           ...prev,
           [roomId]: {
             ...roomData,
+            info: {
+              ...roomData.info,
+              activeCall: updatedActiveCall
+            },
             users: remainingUsers || roomData.users.filter((u) => u.socketId !== leavingUser?.socketId),
             messages: msgs
           }
@@ -1498,14 +1517,41 @@ export default function App() {
   // Handle Leave Room
   const handleLeaveRoom = async (roomId = activeRoomId) => {
     if (!roomId) return;
+    const leavingRoomData = joinedRooms[roomId];
     if (isInCall && callRoomId === roomId) {
-      leaveCall();
+      await leaveCall();
       setShowCallModal(false);
       setIsCallModalMinimized(false);
     }
     try {
       await emitWithAck('leave-room', { roomId });
       removeRoomKey(roomId);
+
+      if (leavingRoomData?.info?.isPublic && !leavingRoomData?.info?.isDirect) {
+        const remainingCount = Math.max(0, (leavingRoomData.users?.length || 1) - 1);
+        const preservedMeta = {
+          id: roomId,
+          roomId,
+          name: leavingRoomData.info.name,
+          emoji: leavingRoomData.info.emoji || '💬',
+          isPublic: true,
+          isPrivate: false,
+          hasPassphrase: Boolean(leavingRoomData.info.hasPassphrase),
+          publicKey: leavingRoomData.base64Key || leavingRoomData.info.publicKey || null,
+          userCount: remainingCount,
+          activeCall: null
+        };
+        setPublicRooms((prev) => {
+          const list = Array.isArray(prev) ? prev : [];
+          const idx = list.findIndex((r) => (r.roomId || r.id) === roomId);
+          if (idx >= 0) {
+            const updated = [...list];
+            updated[idx] = { ...updated[idx], ...preservedMeta };
+            return updated;
+          }
+          return [preservedMeta, ...list];
+        });
+      }
 
       setJoinedRooms((prev) => {
         const copy = { ...prev };

@@ -335,10 +335,25 @@ class RoomManager {
 
     let newAdmin = null;
 
-    // If room is now empty, destroy and wipe immediately from volatile RAM (Zero Database)
+    // If room is now empty:
+    // - Always wipe message history & call state immediately (Zero-DB privacy)
+    // - For Public rooms, preserve the room directory entry so users can re-join anytime
+    // - For Private/Direct rooms, destroy permanently when empty
     if (room.users.size === 0) {
       room.messages = [];
       room.activeCall = null;
+      if (room.isPublic && !room.isDirect) {
+        room.creatorSocketId = null;
+        return {
+          success: true,
+          roomDeleted: false,
+          isEmptyPublicRoom: true,
+          roomId,
+          leavingUser,
+          remainingUsers: [],
+          callUpdate
+        };
+      }
       this.rooms.delete(roomId);
       return {
         success: true,
@@ -1010,7 +1025,8 @@ class RoomManager {
 
     room.activeCall.participants.delete(socketId);
 
-    if (room.activeCall.participants.size === 0) {
+    const isDirectCall = room.isDirect || (roomId && roomId.startsWith('dm-'));
+    if (room.activeCall.participants.size === 0 || isDirectCall) {
       room.activeCall = null;
       return {
         success: true,
