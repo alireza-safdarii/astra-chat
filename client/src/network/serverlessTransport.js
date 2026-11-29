@@ -1,0 +1,882 @@
+/**
+ * Astra Serverless Signaling Engine
+ * Pure JavaScript MQTT 3.1.1 over Secure WebSocket (WSS)
+ * Zero Backend Dependency • Zero Server Cost • 100% Client-Side on GitHub Pages
+ * 
+ * Works out-of-the-box with global high-availability public brokers:
+ * - EMQX Public: wss://broker.emqx.io:8084/mqtt
+ * - HiveMQ Public: wss://broker.hivemq.com:8884/mqtt
+ * - Mosquitto Public: wss://test.mosquitto.org:8081
+ */
+
+const PUBLIC_BROKERS = [
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt',
+  'wss://test.mosquitto.org:8081'
+];
+
+// Helper: MQTT variable length integer encoder
+function encodeRemainingLength(length) {
+  const bytes = [];
+  do {
+    let encodedByte = length % 128;
+    length = Math.floor(length / 128);
+    if (length > 0) {
+      encodedByte |= 128;
+    }
+    bytes.push(encodedByte);
+  } while (length > 0);
+  return bytes;
+}
+
+// Helper: MQTT variable length integer decoder
+function decodeRemainingLength(buf, offset) {
+  let multiplier = 1;
+  let value = 0;
+  let bytesRead = 0;
+  let encodedByte;
+  do {
+    encodedByte = buf[offset + bytesRead];
+    value += (encodedByte & 127) * multiplier;
+    multiplier *= 128;
+    bytesRead++;
+    if (multiplier > 128 * 128 * 128) throw new Error('Malformed Remaining Length');
+  } while ((encodedByte & 128) !== 0);
+  return { value, bytesRead };
+}
+
+// Helper: MQTT Topic Wildcard Matcher (+ and #)
+function mqttTopicMatches(filter, topic) {
+  if (filter === '#' || filter === topic) return true;
+  const filterParts = filter.split('/');
+  const topicParts = topic.split('/');
+  for (let i = 0; i < filterParts.length; i++) {
+    const f = filterParts[i];
+    if (f === '#') return true;
+    if (f === '+') {
+      if (i >= topicParts.length) return false;
+      continue;
+    }
+    if (f !== topicParts[i]) return false;
+  }
+  return filterParts.length === topicParts.length;
+}
+
+export class ServerlessSignalingTransport {
+  constructor(customBrokerUrl = null) {
+    this.brokerIndex = 0;
+    this.customBrokerUrl = customBrokerUrl;
+    this.ws = null;
+    this.id = `peer_${Math.random().toString(36).substring(2, 9)}_${Date.now().toString(36)}`;
+    this.username = 'Anonymous';
+    this.connected = false;
+    this.isServerless = true;
+    this.eventListeners = new Map(); // event -> Set(callbacks)
+    this.subscriptions = new Set();
+    this.nextPacketId = 1;
+    this.pingInterval = null;
+    this.heartbeatInterval = null;
+    this.activeRooms = new Map(); // roomId -> { roomData, peers: Map(peerId -> { lastSeen, username }) }
+    this.knownPublicRooms = new Map();
+
+    this.connect();
+  }
+
+  getBrokerUrl() {
+    if (this.customBrokerUrl) return this.customBrokerUrl;
+    return PUBLIC_BROKERS[this.brokerIndex % PUBLIC_BROKERS.length];
+  }
+
+  connect() {
+    if (this.ws && (this.ws.readyState === WebSocket.CONNECTING || this.ws.readyState === WebSocket.OPEN)) {
+      return;
+    }
+
+    const url = this.getBrokerUrl();
+    console.log(`[ServerlessTransport] Connecting to decentralized broker: ${url} (Peer: ${this.id})`);
+
+    try {
+      this.ws = new WebSocket(url, ['mqtt']);
+      this.ws.binaryType = 'arraybuffer';
+
+      this.ws.onopen = () => {
+        this.sendConnectPacket();
+      };
+
+      this.ws.onmessage = (event) => {
+        this.handleSocketData(event.data);
+      };
+
+      this.ws.onclose = () => {
+        const wasConnected = this.connected;
+        this.connected = false;
+        this.cleanupTimers();
+        if (wasConnected) {
+          this.emitLocal('disconnect', 'transport close');
+        }
+        // Auto-failover to next broker after 3s
+        setTimeout(() => {
+          this.brokerIndex++;
+          this.connect();
+        }, 3000);
+      };
+
+      this.ws.onerror = (err) => {
+        console.warn(`[ServerlessTransport] Broker connection error at ${url}:`, err);
+        this.ws?.close();
+      };
+    } catch (e) {
+      console.error('[ServerlessTransport] Failed to initialize WebSocket:', e);
+      setTimeout(() => {
+        this.brokerIndex++;
+        this.connect();
+      }, 3000);
+    }
+  }
+
+  sendConnectPacket() {
+    const enc = new TextEncoder();
+    const protocolName = enc.encode('MQTT');
+    const clientIdBytes = enc.encode(this.id);
+
+    const varHeader = [
+      0x00, protocolName.length, ...protocolName,
+      0x04, // MQTT 3.1.1
+      0x02, // Clean session = true
+      0x00, 0x3C // Keep-alive 60 seconds
+    ];
+
+    const payload = [
+      (clientIdBytes.length >> 8) & 0xFF, clientIdBytes.length & 0xFF,
+      ...clientIdBytes
+    ];
+
+    const remaining = [...varHeader, ...payload];
+    const remLenBytes = encodeRemainingLength(remaining.length);
+    const packet = new Uint8Array([0x10, ...remLenBytes, ...remaining]);
+
+    this.sendRaw(packet);
+  }
+
+  sendRaw(uint8Array) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(uint8Array.buffer);
+    }
+  }
+
+  publish(topic, messageObj) {
+    const payloadStr = typeof messageObj === 'string' ? messageObj : JSON.stringify(messageObj);
+    const enc = new TextEncoder();
+    const topicBytes = enc.encode(topic);
+    const payloadBytes = enc.encode(payloadStr);
+
+    const varHeader = [
+      (topicBytes.length >> 8) & 0xFF, topicBytes.length & 0xFF,
+      ...topicBytes
+    ];
+
+    const remaining = [...varHeader, ...payloadBytes];
+    const remLenBytes = encodeRemainingLength(remaining.length);
+    const packet = new Uint8Array([0x30, ...remLenBytes, ...remaining]); // QoS 0
+
+    this.sendRaw(packet);
+  }
+
+  subscribe(topic) {
+    if (this.subscriptions.has(topic)) return;
+    this.subscriptions.add(topic);
+
+    if (!this.connected) return;
+
+    const enc = new TextEncoder();
+    const topicBytes = enc.encode(topic);
+    const packetId = this.nextPacketId++;
+
+    const varHeader = [(packetId >> 8) & 0xFF, packetId & 0xFF];
+    const payload = [
+      (topicBytes.length >> 8) & 0xFF, topicBytes.length & 0xFF,
+      ...topicBytes,
+      0x00 // QoS 0
+    ];
+
+    const remaining = [...varHeader, ...payload];
+    const remLenBytes = encodeRemainingLength(remaining.length);
+    const packet = new Uint8Array([0x82, ...remLenBytes, ...remaining]);
+
+    this.sendRaw(packet);
+  }
+
+  unsubscribe(topic) {
+    this.subscriptions.delete(topic);
+    if (!this.connected) return;
+
+    const enc = new TextEncoder();
+    const topicBytes = enc.encode(topic);
+    const packetId = this.nextPacketId++;
+
+    const varHeader = [(packetId >> 8) & 0xFF, packetId & 0xFF];
+    const payload = [
+      (topicBytes.length >> 8) & 0xFF, topicBytes.length & 0xFF,
+      ...topicBytes
+    ];
+
+    const remaining = [...varHeader, ...payload];
+    const remLenBytes = encodeRemainingLength(remaining.length);
+    const packet = new Uint8Array([0xA2, ...remLenBytes, ...remaining]);
+
+    this.sendRaw(packet);
+  }
+
+  handleSocketData(arrayBuffer) {
+    const buf = new Uint8Array(arrayBuffer);
+    let offset = 0;
+
+    while (offset < buf.length) {
+      const packetType = (buf[offset] >> 4) & 0x0F;
+      const { value: remLen, bytesRead } = decodeRemainingLength(buf, offset + 1);
+      const totalLen = 1 + bytesRead + remLen;
+      if (offset + totalLen > buf.length) break;
+
+      const packet = buf.slice(offset, offset + totalLen);
+      this.handlePacket(packetType, packet, 1 + bytesRead, remLen);
+      offset += totalLen;
+    }
+  }
+
+  handlePacket(packetType, packet, headerLen, remLen) {
+    if (packetType === 2) {
+      // CONNACK
+      const returnCode = packet[headerLen + 1];
+      if (returnCode === 0) {
+        this.connected = true;
+        console.log(`[ServerlessTransport] Connected to broker successfully! Peer ID: ${this.id}`);
+
+        // Re-subscribe all topics
+        this.subscriptions.add(`astra/peer/${this.id}/#`);
+        this.subscriptions.add('astra/public/rooms');
+        for (const topic of this.subscriptions) {
+          this.subscribe(topic);
+        }
+
+        this.startTimers();
+        this.emitLocal('connect');
+      } else {
+        console.warn(`[ServerlessTransport] Broker connection refused with code: ${returnCode}`);
+      }
+    } else if (packetType === 3) {
+      // PUBLISH
+      const topicLen = (packet[headerLen] << 8) | packet[headerLen + 1];
+      const dec = new TextDecoder();
+      const topic = dec.decode(packet.slice(headerLen + 2, headerLen + 2 + topicLen));
+      const payloadStr = dec.decode(packet.slice(headerLen + 2 + topicLen, headerLen + remLen));
+
+      try {
+        const payload = JSON.parse(payloadStr);
+        this.routeInboundMessage(topic, payload);
+      } catch (err) {
+        // Raw non-JSON payload
+        this.routeInboundMessage(topic, payloadStr);
+      }
+    } else if (packetType === 13) {
+      // PINGRESP
+    }
+  }
+
+  routeInboundMessage(topic, data) {
+    // 1. Direct Peer Inbound Messages
+    if (topic.startsWith(`astra/peer/${this.id}/`)) {
+      const sub = topic.replace(`astra/peer/${this.id}/`, '');
+      if (sub === 'call') {
+        this.emitLocal('call-signal', data);
+      } else if (sub === 'call-events') {
+        if (data.type === 'user-already-in-call') {
+          const room = this.activeRooms.get(data.roomId);
+          if (room) {
+            room.activeCallParticipants = room.activeCallParticipants || new Map();
+            room.activeCallParticipants.set(data.participant.socketId, data.participant);
+          }
+          this.emitLocal('user-joined-call', {
+            roomId: data.roomId,
+            participant: data.participant
+          });
+        }
+      } else if (sub === 'file') {
+        if (data.type === 'offer') this.emitLocal('file-transfer-offer', data.payload);
+        else if (data.type === 'response') this.emitLocal('file-transfer-response', data.payload);
+        else if (data.type === 'signal') this.emitLocal('file-transfer-signal', data.payload);
+        else if (data.type === 'cancel') this.emitLocal('file-transfer-cancel', data.payload);
+        else if (data.type === 'completed') this.emitLocal('file-transfer-completed', data.payload);
+      } else if (sub === 'presence') {
+        if (data.type === 'presence-welcome' && data.user) {
+          const room = this.activeRooms.get(data.roomId);
+          if (room) {
+            room.peers.set(data.user.socketId, {
+              username: data.user.username,
+              isHost: Boolean(data.user.isHost),
+              lastSeen: Date.now()
+            });
+            this.emitLocal('user-joined', {
+              user: data.user,
+              roomMembers: Array.from(room.peers.entries()).map(([sid, p]) => ({
+                socketId: sid,
+                username: p.username,
+                isHost: p.isHost
+              }))
+            });
+          }
+        }
+      }
+      return;
+    }
+
+    // 2. Room Channel Inbound Messages
+    if (topic.startsWith('astra/room/')) {
+      const parts = topic.split('/');
+      const roomId = parts[2];
+      const channel = parts[3];
+
+      const room = this.activeRooms.get(roomId);
+
+      if (channel === 'presence') {
+        if (data.type === 'user-joined' && data.user) {
+          if (data.user.socketId !== this.id) {
+            if (room) {
+              room.peers.set(data.user.socketId, {
+                username: data.user.username,
+                isHost: Boolean(data.user.isHost),
+                lastSeen: Date.now()
+              });
+              // Send presence welcome back to joining peer
+              this.publish(`astra/peer/${data.user.socketId}/presence`, {
+                type: 'presence-welcome',
+                roomId,
+                user: {
+                  socketId: this.id,
+                  username: this.username,
+                  isHost: room.roomData.hostId === this.id
+                }
+              });
+              this.emitLocal('user-joined', {
+                user: data.user,
+                roomMembers: Array.from(room.peers.entries()).map(([sid, p]) => ({
+                  socketId: sid,
+                  username: p.username,
+                  isHost: p.isHost
+                }))
+              });
+            }
+          }
+        } else if (data.type === 'user-left') {
+          if (room && room.peers.has(data.socketId)) {
+            room.peers.delete(data.socketId);
+            this.emitLocal('user-left', {
+              user: { socketId: data.socketId, username: data.username },
+              roomMembers: Array.from(room.peers.entries()).map(([sid, p]) => ({
+                socketId: sid,
+                username: p.username,
+                isHost: p.isHost
+              }))
+            });
+          }
+        }
+      } else if (channel === 'messages') {
+        if (data.sender && data.sender.socketId !== this.id) {
+          this.emitLocal('new-message', data);
+        }
+      } else if (channel === 'delete-message') {
+        this.emitLocal('message-deleted', data);
+      } else if (channel === 'edit-message') {
+        this.emitLocal('message-edited', data);
+      } else if (channel === 'typing') {
+        if (data.senderSocketId !== this.id) {
+          this.emitLocal('user-typing', data);
+        }
+      } else if (channel === 'call-events') {
+        if (data.type === 'user-joined-call' && data.participant) {
+          if (data.participant.socketId !== this.id) {
+            if (room) {
+              room.activeCallParticipants = room.activeCallParticipants || new Map();
+              room.activeCallParticipants.set(data.participant.socketId, data.participant);
+
+              // If I am currently in this call, inform the new participant that I am here!
+              if (this.currentCallRoomId === roomId) {
+                this.publish(`astra/peer/${data.participant.socketId}/call-events`, {
+                  type: 'user-already-in-call',
+                  roomId,
+                  participant: {
+                    socketId: this.id,
+                    username: this.username
+                  }
+                });
+              }
+            }
+            this.emitLocal('user-joined-call', {
+              roomId,
+              participant: data.participant
+            });
+          }
+        } else if (data.type === 'user-call-media-state-changed') {
+          if (data.participant && data.participant.socketId !== this.id) {
+            this.emitLocal('user-call-media-state-changed', {
+              roomId,
+              participant: data.participant
+            });
+          }
+        } else if (data.type === 'user-left-call') {
+          if (room && room.activeCallParticipants && data.leftUser) {
+            room.activeCallParticipants.delete(data.leftUser.socketId);
+          }
+          this.emitLocal('user-left-call', {
+            roomId,
+            leftUser: data.leftUser
+          });
+        } else if (data.type === 'call-started') {
+          this.emitLocal('call-started', data);
+        } else if (data.type === 'call-ended') {
+          this.emitLocal('call-ended', data);
+        }
+      } else if (channel === 'file') {
+        if (data.sender && data.sender.socketId !== this.id) {
+          if (data.type === 'offer') this.emitLocal('file-transfer-offer', data.payload);
+          else if (data.type === 'response') this.emitLocal('file-transfer-response', data.payload);
+          else if (data.type === 'signal') this.emitLocal('file-transfer-signal', data.payload);
+          else if (data.type === 'cancel') this.emitLocal('file-transfer-cancel', data.payload);
+          else if (data.type === 'completed') this.emitLocal('file-transfer-completed', data.payload);
+        }
+      } else if (channel === 'kicked') {
+        if (data.targetSocketId === this.id) {
+          this.emitLocal('kicked-from-room', data);
+        } else {
+          this.emitLocal('user-kicked', data);
+        }
+      } else if (channel === 'deleted') {
+        this.emitLocal('room-deleted', data);
+      } else if (channel === 'heartbeat') {
+        if (room && data.socketId && data.socketId !== this.id) {
+          const peer = room.peers.get(data.socketId);
+          if (peer) {
+            peer.lastSeen = Date.now();
+          } else {
+            room.peers.set(data.socketId, {
+              username: data.username,
+              isHost: false,
+              lastSeen: Date.now()
+            });
+            this.emitLocal('user-joined', {
+              user: { socketId: data.socketId, username: data.username },
+              roomMembers: Array.from(room.peers.entries()).map(([sid, p]) => ({
+                socketId: sid,
+                username: p.username,
+                isHost: p.isHost
+              }))
+            });
+          }
+        }
+      }
+      return;
+    }
+
+    // 3. Public Rooms Channel
+    if (topic === 'astra/public/rooms') {
+      if (data && data.roomId) {
+        this.knownPublicRooms.set(data.roomId, {
+          id: data.roomId,
+          name: data.name,
+          isPrivate: false,
+          userCount: data.userCount || 1,
+          createdAt: data.createdAt || Date.now(),
+          lastAnnounced: Date.now()
+        });
+        this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
+      }
+    }
+  }
+
+  startTimers() {
+    this.cleanupTimers();
+
+    // 1. MQTT PINGREQ every 30 seconds
+    this.pingInterval = setInterval(() => {
+      if (this.connected) {
+        this.sendRaw(new Uint8Array([0xC0, 0x00]));
+      }
+    }, 30000);
+
+    // 2. Room Presence Heartbeat & Peer Garbage Collector every 10 seconds
+    this.heartbeatInterval = setInterval(() => {
+      const now = Date.now();
+      for (const [roomId, room] of this.activeRooms.entries()) {
+        // Send heartbeat
+        this.publish(`astra/room/${roomId}/heartbeat`, {
+          socketId: this.id,
+          username: this.username
+        });
+
+        // Announce public room periodically
+        if (!room.roomData.isPrivate) {
+          this.publish('astra/public/rooms', {
+            roomId,
+            name: room.roomData.name,
+            userCount: room.peers.size + 1,
+            createdAt: room.roomData.createdAt
+          });
+        }
+
+        // Garbage collect silent peers (no ping for 35s)
+        for (const [peerId, peer] of room.peers.entries()) {
+          if (now - peer.lastSeen > 35000) {
+            room.peers.delete(peerId);
+            this.emitLocal('user-left', {
+              user: { socketId: peerId, username: peer.username },
+              roomMembers: Array.from(room.peers.entries()).map(([sid, p]) => ({
+                socketId: sid,
+                username: p.username,
+                isHost: p.isHost
+              }))
+            });
+          }
+        }
+      }
+    }, 10000);
+  }
+
+  cleanupTimers() {
+    if (this.pingInterval) clearInterval(this.pingInterval);
+    if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
+  }
+
+  // Socket.IO Compatibility Layer
+  on(event, handler) {
+    if (!this.eventListeners.has(event)) {
+      this.eventListeners.set(event, new Set());
+    }
+    this.eventListeners.get(event).add(handler);
+    return this;
+  }
+
+  once(event, handler) {
+    const wrapper = (...args) => {
+      this.off(event, wrapper);
+      handler(...args);
+    };
+    return this.on(event, wrapper);
+  }
+
+  off(event, handler) {
+    if (this.eventListeners.has(event)) {
+      this.eventListeners.get(event).delete(handler);
+    }
+    return this;
+  }
+
+  emitLocal(event, ...args) {
+    const listeners = this.eventListeners.get(event);
+    if (listeners) {
+      for (const handler of Array.from(listeners)) {
+        try {
+          handler(...args);
+        } catch (e) {
+          console.error(`[ServerlessTransport] Listener error for ${event}:`, e);
+        }
+      }
+    }
+  }
+
+  emit(event, data, ackCallback) {
+    this.handleEmit(event, data)
+      .then((res) => ackCallback?.(res))
+      .catch((err) => ackCallback?.({ error: err.message }));
+  }
+
+  async handleEmit(event, data = {}) {
+    if (event === 'set-username') {
+      this.username = data.username || this.username;
+      return { success: true, username: this.username };
+    }
+
+    if (event === 'create-room') {
+      const roomId = data.roomId || `room_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      const room = {
+        id: roomId,
+        name: data.name || roomId,
+        isPrivate: Boolean(data.isPrivate),
+        isPublic: !Boolean(data.isPrivate),
+        hostId: this.id,
+        createdAt: Date.now(),
+        users: [{ socketId: this.id, username: this.username, isAdmin: true, isHost: true }],
+        members: [{ socketId: this.id, username: this.username, isAdmin: true, isHost: true }]
+      };
+
+      const peersMap = new Map();
+      this.activeRooms.set(roomId, { roomData: room, peers: peersMap });
+
+      // Subscribe to room topics
+      this.subscribe(`astra/room/${roomId}/#`);
+
+      // Announce join
+      this.publish(`astra/room/${roomId}/presence`, {
+        type: 'user-joined',
+        user: { socketId: this.id, username: this.username, isHost: true, isAdmin: true }
+      });
+
+      if (!room.isPrivate) {
+        this.publish('astra/public/rooms', {
+          roomId,
+          name: room.name,
+          userCount: 1,
+          createdAt: room.createdAt
+        });
+      }
+
+      const creatorUser = { socketId: this.id, username: this.username, isAdmin: true, isHost: true };
+      return { success: true, room, user: creatorUser };
+    }
+
+    if (event === 'join-room') {
+      const roomId = data.roomId;
+      let room = this.activeRooms.get(roomId)?.roomData;
+      if (!room) {
+        room = {
+          id: roomId,
+          name: roomId,
+          isPrivate: false,
+          isPublic: true,
+          hostId: null,
+          createdAt: Date.now(),
+          members: [{ socketId: this.id, username: this.username, isHost: false, isAdmin: false }]
+        };
+        this.activeRooms.set(roomId, { roomData: room, peers: new Map() });
+      }
+
+      this.subscribe(`astra/room/${roomId}/#`);
+
+      // Announce join to peers in this room
+      this.publish(`astra/room/${roomId}/presence`, {
+        type: 'user-joined',
+        user: { socketId: this.id, username: this.username, isHost: false }
+      });
+
+      const userList = [
+        { socketId: this.id, username: this.username, isHost: room.hostId === this.id, isAdmin: room.hostId === this.id },
+        ...Array.from(this.activeRooms.get(roomId).peers.entries()).map(([sid, p]) => ({
+          socketId: sid,
+          username: p.username,
+          isHost: p.isHost,
+          isAdmin: p.isHost || p.isAdmin
+        }))
+      ];
+
+      return {
+        success: true,
+        room: {
+          id: roomId,
+          name: room.name,
+          isPrivate: room.isPrivate,
+          isPublic: !room.isPrivate,
+          users: userList,
+          members: userList
+        },
+        user: { socketId: this.id, username: this.username, isAdmin: room.hostId === this.id || userList.length <= 1 },
+        users: userList,
+        isHost: room.hostId === this.id
+      };
+    }
+
+    if (event === 'leave-room') {
+      const { roomId } = data;
+      this.publish(`astra/room/${roomId}/presence`, {
+        type: 'user-left',
+        socketId: this.id,
+        username: this.username
+      });
+      this.unsubscribe(`astra/room/${roomId}/#`);
+      this.activeRooms.delete(roomId);
+      return { success: true };
+    }
+
+    if (event === 'send-message') {
+      const { roomId, encryptedData, iv, ephemeralTime } = data;
+      const message = {
+        roomId,
+        encryptedData,
+        iv,
+        ephemeralTime: ephemeralTime || 0,
+        sender: {
+          socketId: this.id,
+          username: this.username
+        },
+        id: `msg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+        timestamp: Date.now()
+      };
+
+      this.publish(`astra/room/${roomId}/messages`, message);
+      // Dispatch locally immediately so sender doesn't wait
+      this.emitLocal('new-message', message);
+      return { success: true };
+    }
+
+    if (event === 'delete-message') {
+      const { roomId, messageId } = data;
+      this.publish(`astra/room/${roomId}/delete-message`, { roomId, messageId });
+      this.emitLocal('message-deleted', { roomId, messageId });
+      return { success: true };
+    }
+
+    if (event === 'edit-message') {
+      const { roomId, messageId, payload } = data;
+      const editEnvelope = {
+        roomId,
+        messageId,
+        iv: payload?.iv,
+        ciphertext: payload?.ciphertext,
+        editedAt: Date.now(),
+        editor: this.username,
+        editorSocketId: this.id
+      };
+      this.publish(`astra/room/${roomId}/edit-message`, editEnvelope);
+      this.emitLocal('message-edited', editEnvelope);
+      return { success: true, messageId };
+    }
+
+    if (event === 'user-typing') {
+      const { roomId, isTyping } = data;
+      this.publish(`astra/room/${roomId}/typing`, {
+        roomId,
+        senderSocketId: this.id,
+        username: this.username,
+        isTyping
+      });
+      return { success: true };
+    }
+
+    if (event === 'kick-user') {
+      const { roomId, targetSocketId } = data;
+      this.publish(`astra/room/${roomId}/kicked`, { roomId, targetSocketId });
+      return { success: true };
+    }
+
+    if (event === 'delete-room') {
+      const { roomId } = data;
+      this.publish(`astra/room/${roomId}/deleted`, { roomId });
+      return { success: true };
+    }
+
+    if (event === 'get-public-rooms') {
+      return Array.from(this.knownPublicRooms.values());
+    }
+
+    // WebRTC Calling Signaling
+    if (event === 'join-call') {
+      const { roomId } = data;
+      this.currentCallRoomId = roomId;
+
+      let room = this.activeRooms.get(roomId);
+      if (room) {
+        room.activeCallParticipants = room.activeCallParticipants || new Map();
+        room.activeCallParticipants.set(this.id, {
+          socketId: this.id,
+          username: this.username
+        });
+      }
+
+      const participant = { socketId: this.id, username: this.username };
+
+      // Announce to all peers in room
+      this.publish(`astra/room/${roomId}/call-events`, {
+        type: 'user-joined-call',
+        roomId,
+        participant
+      });
+
+      const existingParticipants = room && room.activeCallParticipants
+        ? Array.from(room.activeCallParticipants.values()).filter((p) => p.socketId !== this.id)
+        : [];
+
+      return {
+        success: true,
+        participant,
+        existingParticipants
+      };
+    }
+
+    if (event === 'leave-call') {
+      const { roomId } = data;
+      this.currentCallRoomId = null;
+
+      let room = this.activeRooms.get(roomId);
+      if (room && room.activeCallParticipants) {
+        room.activeCallParticipants.delete(this.id);
+      }
+
+      this.publish(`astra/room/${roomId}/call-events`, {
+        type: 'user-left-call',
+        roomId,
+        leftUser: { socketId: this.id, username: this.username }
+      });
+      return { success: true };
+    }
+
+    if (event === 'update-call-media-state') {
+      const { roomId, mediaState } = data;
+      this.publish(`astra/room/${roomId}/call-events`, {
+        type: 'user-call-media-state-changed',
+        roomId,
+        participant: {
+          socketId: this.id,
+          username: this.username,
+          ...mediaState
+        }
+      });
+      return { success: true };
+    }
+
+    if (event === 'call-signal') {
+      const { roomId, targetSocketId, signalData } = data;
+      this.publish(`astra/peer/${targetSocketId}/call`, {
+        roomId,
+        targetSocketId,
+        senderSocketId: this.id,
+        senderUsername: this.username,
+        signalData
+      });
+      return { success: true };
+    }
+
+    // P2P File Transfer Signaling
+    if (
+      event === 'file-transfer-offer' ||
+      event === 'file-transfer-response' ||
+      event === 'file-transfer-signal' ||
+      event === 'file-transfer-cancel' ||
+      event === 'file-transfer-completed'
+    ) {
+      const targetSocketId = data.targetSocketId;
+      const type = event.replace('file-transfer-', '');
+      const signalPayload = {
+        type,
+        payload: {
+          ...data,
+          sender: { socketId: this.id, username: this.username }
+        }
+      };
+
+      if (targetSocketId) {
+        this.publish(`astra/peer/${targetSocketId}/file`, signalPayload);
+      } else if (data.roomId) {
+        this.publish(`astra/room/${data.roomId}/file`, signalPayload);
+      }
+      return { success: true };
+    }
+
+    return { success: true };
+  }
+
+  disconnect() {
+    this.cleanupTimers();
+    if (this.ws) {
+      this.ws.close();
+      this.ws = null;
+    }
+    this.connected = false;
+  }
+}

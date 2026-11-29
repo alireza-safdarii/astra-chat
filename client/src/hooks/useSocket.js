@@ -1,0 +1,158 @@
+import { useEffect, useRef, useState, useCallback } from 'react';
+import { io } from 'socket.io-client';
+import { ServerlessSignalingTransport } from '../network/serverlessTransport';
+
+export function useSocket() {
+  const socketRef = useRef(null);
+  const [isConnected, setIsConnected] = useState(false);
+  const [socketId, setSocketId] = useState(null);
+  const [isServerless, setIsServerless] = useState(false);
+
+  useEffect(() => {
+    const isGitHubPages =
+      typeof window !== 'undefined' &&
+      (window.location.hostname.endsWith('github.io') ||
+        window.location.hostname.includes('github') ||
+        window.location.protocol === 'file:');
+
+    const forcedMode = typeof localStorage !== 'undefined' ? localStorage.getItem('astra_signaling_mode') : null;
+    const preferServerless = forcedMode === 'serverless' || (isGitHubPages && forcedMode !== 'socketio');
+
+    let client = null;
+    let fallbackTimer = null;
+
+    const setupServerlessTransport = () => {
+      console.log('[Signaling] Activating Decentralized Serverless Transport (MQTT over WSS)...');
+      if (client && typeof client.disconnect === 'function') {
+        try { client.disconnect(); } catch (e) {}
+      }
+
+      const serverless = new ServerlessSignalingTransport();
+      socketRef.current = serverless;
+      setIsServerless(true);
+      setSocketId(serverless.id);
+
+      serverless.on('connect', () => {
+        setIsConnected(true);
+        setSocketId(serverless.id);
+      });
+
+      serverless.on('disconnect', () => {
+        setIsConnected(false);
+      });
+
+      if (serverless.connected) {
+        setIsConnected(true);
+      }
+    };
+
+    if (preferServerless) {
+      setupServerlessTransport();
+    } else {
+      // Attempt Socket.IO local/custom server first
+      client = io({
+        reconnection: true,
+        reconnectionAttempts: 3,
+        reconnectionDelay: 1000,
+        reconnectionDelayMax: 3000,
+        timeout: 4000,
+        transports: ['websocket', 'polling']
+      });
+
+      socketRef.current = client;
+
+      client.on('connect', () => {
+        if (fallbackTimer) clearTimeout(fallbackTimer);
+        setIsConnected(true);
+        setSocketId(client.id);
+        setIsServerless(false);
+      });
+
+      client.on('disconnect', () => {
+        setIsConnected(false);
+      });
+
+      // If cannot connect to local server within 3 seconds, auto-fallback to serverless
+      fallbackTimer = setTimeout(() => {
+        if (!client.connected) {
+          console.warn('[Signaling] Local Socket.IO unreachable. Automatically falling back to Serverless Mode...');
+          setupServerlessTransport();
+        }
+      }, 3000);
+
+      client.on('connect_error', () => {
+        if (!client.connected) {
+          console.warn('[Signaling] Socket.IO connection failed. Switching to Serverless Mode...');
+          setupServerlessTransport();
+        }
+      });
+    }
+
+    return () => {
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      if (socketRef.current && typeof socketRef.current.disconnect === 'function') {
+        socketRef.current.disconnect();
+      }
+    };
+  }, []);
+
+  const emitWithAck = useCallback((event, data) => {
+    return new Promise((resolve, reject) => {
+      const socket = socketRef.current;
+      if (!socket) {
+        return reject(new Error('Signaling client is not initialized.'));
+      }
+
+      const executeEmit = () => {
+        let timeoutId = setTimeout(() => {
+          timeoutId = null;
+          reject(new Error(`Request timed out for event: ${event}`));
+        }, 8000);
+
+        const ackCallback = (response) => {
+          if (!timeoutId) return;
+          clearTimeout(timeoutId);
+          timeoutId = null;
+          if (response && response.error) {
+            reject(new Error(response.message || response.error));
+          } else {
+            resolve(response);
+          }
+        };
+
+        if (data !== undefined) {
+          socket.emit(event, data, ackCallback);
+        } else {
+          socket.emit(event, ackCallback);
+        }
+      };
+
+      if (socket.connected) {
+        executeEmit();
+      } else {
+        let connectTimeout = setTimeout(() => {
+          connectTimeout = null;
+          socket.off?.('connect', onConnect);
+          reject(new Error('Connection to signaling network timed out. Please check your connection.'));
+        }, 8000);
+
+        const onConnect = () => {
+          if (!connectTimeout) return;
+          clearTimeout(connectTimeout);
+          connectTimeout = null;
+          executeEmit();
+        };
+
+        socket.once?.('connect', onConnect);
+      }
+    });
+  }, []);
+
+  return {
+    socket: socketRef.current,
+    isConnected,
+    socketId,
+    isServerless,
+    emitWithAck
+  };
+}

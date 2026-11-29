@@ -1,0 +1,27 @@
+{
+  "name": "astra-chat",
+  "version": "1.0.0",
+  "description": "Astra Chat: Zero-Database Ephemeral E2EE Web Chat, WebRTC Voice/Video & Adversarial Threat Radar",
+  "main": "server/src/server.js",
+  "scripts": {
+    "start": "node server/src/server.js",
+    "build": "npm run build --prefix client",
+    "test": "node test/test-e2ee.js",
+    "dev:server": "npm run dev --prefix server",
+    "dev:client": "npm run dev --prefix client"
+  },
+  "keywords": [
+    "chat",
+    "e2ee",
+    "encryption",
+    "telegram-web",
+    "zero-database",
+    "in-memory",
+    "websocket",
+    "socket.io",
+    "web-crypto-api"
+  ],
+  "author": "",
+  "license": "MIT",
+  "type": "commonjs"
+}
