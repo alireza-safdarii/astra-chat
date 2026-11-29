@@ -451,16 +451,28 @@ export class ServerlessSignalingTransport {
             });
           }
         } else if (data.type === 'user-left-call') {
+          if (data.leftUser?.socketId === this.id) return;
+          let remainingParticipants = [];
           if (room && room.activeCallParticipants && data.leftUser) {
             room.activeCallParticipants.delete(data.leftUser.socketId);
+            remainingParticipants = Array.from(room.activeCallParticipants.values());
           }
           this.emitLocal('user-left-call', {
             roomId,
-            leftUser: data.leftUser
+            leftUser: data.leftUser,
+            remainingParticipants
           });
+          if (remainingParticipants.length === 0) {
+            this.emitLocal('call-ended', { roomId });
+          }
         } else if (data.type === 'call-started') {
-          this.emitLocal('call-started', data);
+          if (data.startedBy !== this.id) {
+            this.emitLocal('call-started', data);
+          }
         } else if (data.type === 'call-ended') {
+          if (room && room.activeCallParticipants) {
+            room.activeCallParticipants.clear();
+          }
           this.emitLocal('call-ended', data);
         }
       } else if (channel === 'file') {
@@ -938,16 +950,31 @@ export class ServerlessSignalingTransport {
       const { roomId } = data;
       this.currentCallRoomId = roomId;
 
+      const participant = { socketId: this.id, username: this.username };
       let room = this.activeRooms.get(roomId);
+      let isNewCall = false;
       if (room) {
         room.activeCallParticipants = room.activeCallParticipants || new Map();
-        room.activeCallParticipants.set(this.id, {
-          socketId: this.id,
-          username: this.username
-        });
+        isNewCall = room.activeCallParticipants.size === 0;
+        room.activeCallParticipants.set(this.id, participant);
       }
 
-      const participant = { socketId: this.id, username: this.username };
+      const allParticipants = room && room.activeCallParticipants
+        ? Array.from(room.activeCallParticipants.values())
+        : [participant];
+
+      if (isNewCall) {
+        const callInfo = { participantCount: allParticipants.length, participants: allParticipants };
+        this.publish(`astra/room/${roomId}/call-events`, {
+          type: 'call-started',
+          roomId,
+          startedBy: this.id,
+          call: callInfo
+        });
+        this.emitLocal('call-started', { roomId, call: callInfo });
+      } else {
+        this.emitLocal('user-joined-call', { roomId, participant });
+      }
 
       // Announce to all peers in room
       this.publish(`astra/room/${roomId}/call-events`, {
@@ -956,9 +983,7 @@ export class ServerlessSignalingTransport {
         participant
       });
 
-      const existingParticipants = room && room.activeCallParticipants
-        ? Array.from(room.activeCallParticipants.values()).filter((p) => p.socketId !== this.id)
-        : [];
+      const existingParticipants = allParticipants.filter((p) => p.socketId !== this.id);
 
       return {
         success: true,
@@ -972,15 +997,27 @@ export class ServerlessSignalingTransport {
       this.currentCallRoomId = null;
 
       let room = this.activeRooms.get(roomId);
+      let remainingParticipants = [];
       if (room && room.activeCallParticipants) {
         room.activeCallParticipants.delete(this.id);
+        remainingParticipants = Array.from(room.activeCallParticipants.values());
       }
 
+      const leftUser = { socketId: this.id, username: this.username };
       this.publish(`astra/room/${roomId}/call-events`, {
         type: 'user-left-call',
         roomId,
-        leftUser: { socketId: this.id, username: this.username }
+        leftUser
       });
+      this.emitLocal('user-left-call', { roomId, leftUser, remainingParticipants });
+
+      if (remainingParticipants.length === 0) {
+        this.publish(`astra/room/${roomId}/call-events`, {
+          type: 'call-ended',
+          roomId
+        });
+        this.emitLocal('call-ended', { roomId });
+      }
       return { success: true };
     }
 

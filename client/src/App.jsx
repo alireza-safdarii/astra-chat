@@ -1233,21 +1233,21 @@ export default function App() {
       setJoinedRooms((prev) => {
         const roomData = prev[roomId];
         if (!roomData || !roomData.info?.activeCall) return prev;
+        const updatedParticipants = remainingParticipants ||
+          (roomData.info.activeCall.participants || []).filter((p) => p.socketId !== leftUser?.socketId);
         return {
           ...prev,
           [roomId]: {
             ...roomData,
             info: {
               ...roomData.info,
-              activeCall: {
-                ...roomData.info.activeCall,
-                participantCount: remainingParticipants
-                  ? remainingParticipants.length
-                  : Math.max(0, roomData.info.activeCall.participantCount - 1),
-                participants:
-                  remainingParticipants ||
-                  roomData.info.activeCall.participants.filter((p) => p.socketId !== leftUser?.socketId)
-              }
+              activeCall: updatedParticipants.length === 0
+                ? null
+                : {
+                    ...roomData.info.activeCall,
+                    participantCount: updatedParticipants.length,
+                    participants: updatedParticipants
+                  }
             }
           }
         };
@@ -1517,6 +1517,7 @@ export default function App() {
         delete copy[roomId];
         return copy;
       });
+      setPublicRooms((prev) => prev.filter((r) => r.id !== roomId));
       if (activeRoomId === roomId) {
         setActiveRoomId(null);
       }
@@ -1940,6 +1941,7 @@ export default function App() {
         currentUsername={username}
         currentSocketId={socketId}
         isServerless={isServerless}
+        onDeleteRoom={handleDeleteRoom}
         onClose={() => {
           setShowAdminDashboard(false);
           const hash = (window.location.hash || '').toLowerCase();

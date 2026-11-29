@@ -221,7 +221,8 @@ export default function AdminDashboardModal({
   publicRooms = [],
   currentUsername = '',
   currentSocketId = '',
-  isServerless = false
+  isServerless = false,
+  onDeleteRoom
 }) {
   const [adminKey, setAdminKey] = useState(() => sessionStorage.getItem('astra_admin_key') || '');
   const [isAuthenticated, setIsAuthenticated] = useState(false);
@@ -550,6 +551,35 @@ export default function AdminDashboardModal({
         body: JSON.stringify({ key: adminKey })
       });
       fetchDashboardData();
+    } catch (e) {}
+  };
+
+  const handleAdminDeleteRoom = async (roomId, roomName) => {
+    if (!window.confirm(`Permanently delete room "${roomName || roomId}"?`)) return;
+    try {
+      if (onDeleteRoom) {
+        await onDeleteRoom(roomId);
+      }
+      if (!isServerlessHost() && !data?.isServerlessMode) {
+        await fetch(`/api/rooms/${encodeURIComponent(roomId)}`, {
+          method: 'DELETE',
+          headers: { 'x-admin-key': adminKey }
+        }).catch(() => {});
+        await fetchDashboardData();
+      } else {
+        setData((prev) => {
+          if (!prev) return prev;
+          const remainingRooms = (prev.rooms || []).filter((r) => r.id !== roomId);
+          return {
+            ...prev,
+            rooms: remainingRooms,
+            metrics: {
+              ...prev.metrics,
+              totalActiveRooms: remainingRooms.length
+            }
+          };
+        });
+      }
     } catch (e) {}
   };
 
@@ -1405,12 +1435,12 @@ export default function AdminDashboardModal({
                   (data?.rooms || []).map((r) => (
                     <div
                       key={r.id}
-                      className="p-3 bg-gray-50 dark:bg-gray-800/60 rounded-2xl border border-gray-200 dark:border-gray-800 flex items-center justify-between"
+                      className="p-3 bg-gray-50 dark:bg-gray-800/60 rounded-2xl border border-gray-200 dark:border-gray-800 flex items-center justify-between gap-3"
                     >
-                      <div>
-                        <div className="font-bold text-xs text-gray-800 dark:text-gray-100 flex items-center gap-1.5">
+                      <div className="min-w-0">
+                        <div className="font-bold text-xs text-gray-800 dark:text-gray-100 flex items-center gap-1.5 flex-wrap">
                           <span>{r.emoji}</span>
-                          <span>{r.name}</span>
+                          <span className="truncate">{r.name}</span>
                           <span className="text-[9px] px-1.5 py-0.5 rounded-md bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-300">
                             {r.isDirect ? 'Direct DM' : r.isPublic ? 'Public' : 'Private'}
                           </span>
@@ -1420,12 +1450,21 @@ export default function AdminDashboardModal({
                             </span>
                           )}
                         </div>
-                        <div className="text-[10px] text-gray-400 mt-1 flex items-center gap-3">
+                        <div className="text-[10px] text-gray-400 mt-1 flex items-center gap-3 flex-wrap">
                           <span>Room ID: <strong className="font-mono">{r.id}</strong></span>
                           <span>Members: <strong>{r.userCount}</strong></span>
                           <span>Encrypted Messages: <strong>{r.messageCount}</strong></span>
                         </div>
                       </div>
+
+                      <button
+                        onClick={() => handleAdminDeleteRoom(r.id, r.name)}
+                        className="px-2.5 py-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 border border-rose-500/20 text-[11px] font-bold flex items-center gap-1 transition-all shrink-0 active:scale-95"
+                        title="Delete this room permanently"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete</span>
+                      </button>
                     </div>
                   ))
                 )}
