@@ -541,28 +541,61 @@ export function useWebRTC(socket, emitWithAck) {
    */
   const leaveCall = useCallback(() => {
     const targetRoomId = callRoomIdRef.current || callRoomId;
-    if (targetRoomId && socket) {
-      socket.emit('leave-call', { roomId: targetRoomId });
-    }
+    const wasInCall = isInCallRef.current;
 
     callRoomIdRef.current = null;
     isInCallRef.current = false;
 
-    // Stop all local media tracks
-    if (localStreamRef.current) {
-      localStreamRef.current.getTracks().forEach((track) => track.stop());
-      localStreamRef.current = null;
+    setLocalStream(null);
+    setRemotePeers({});
+    setIsInCall(false);
+    setCallRoomId(null);
+    setIsMuted(false);
+    setIsVideoOn(false);
+    setIsScreenSharing(false);
+    setIsSpeakingSelf(false);
+
+    if (targetRoomId && (wasInCall || socket)) {
+      if (typeof emitWithAck === 'function') {
+        emitWithAck('leave-call', { roomId: targetRoomId }).catch(() => {
+          try {
+            socket?.emit?.('leave-call', { roomId: targetRoomId });
+          } catch (e) {}
+        });
+      } else if (socket) {
+        try {
+          socket.emit('leave-call', { roomId: targetRoomId });
+        } catch (e) {}
+      }
     }
-    if (screenTrackRef.current) {
-      screenTrackRef.current.stop();
-      screenTrackRef.current = null;
-    }
-    if (selfAudioMonitorRef.current) {
-      try {
+
+    // Stop all local media tracks safely
+    try {
+      if (localStreamRef.current) {
+        localStreamRef.current.getTracks().forEach((track) => {
+          try { track.stop(); } catch (e) {}
+        });
+        localStreamRef.current = null;
+      }
+    } catch (e) {}
+    try {
+      if (screenTrackRef.current) {
+        screenTrackRef.current.stop();
+        screenTrackRef.current = null;
+      }
+    } catch (e) {}
+    try {
+      if (originalVideoTrackRef.current) {
+        originalVideoTrackRef.current.stop();
+        originalVideoTrackRef.current = null;
+      }
+    } catch (e) {}
+    try {
+      if (selfAudioMonitorRef.current) {
         selfAudioMonitorRef.current.stop();
-      } catch (e) {}
-      selfAudioMonitorRef.current = null;
-    }
+        selfAudioMonitorRef.current = null;
+      }
+    } catch (e) {}
 
     // Stop all remote audio monitors
     audioMonitorsRef.current.forEach((monitor) => {
@@ -573,21 +606,14 @@ export function useWebRTC(socket, emitWithAck) {
     audioMonitorsRef.current.clear();
 
     // Close all peer connections
-    peerConnectionsRef.current.forEach((pc) => pc.close());
+    peerConnectionsRef.current.forEach((pc) => {
+      try { pc.close(); } catch (e) {}
+    });
     peerConnectionsRef.current.clear();
     peerStatesRef.current.clear();
     pendingCandidatesRef.current.clear();
     remoteStreamsRef.current.clear();
-
-    setLocalStream(null);
-    setRemotePeers({});
-    setIsInCall(false);
-    setCallRoomId(null);
-    setIsMuted(false);
-    setIsVideoOn(false);
-    setIsScreenSharing(false);
-    setIsSpeakingSelf(false);
-  }, [callRoomId, socket]);
+  }, [callRoomId, socket, emitWithAck]);
 
   /**
    * Toggle Audio Mute
@@ -1019,11 +1045,23 @@ export function useWebRTC(socket, emitWithAck) {
     };
 
     const onCallEnded = ({ roomId }) => {
-      const currentCallRoom = callRoomIdRef.current || callRoomId;
-      if (roomId === currentCallRoom) {
+      const currentCallRoom = callRoomIdRef.current;
+      if (isInCallRef.current && currentCallRoom && roomId === currentCallRoom) {
         leaveCall();
       }
     };
+
+    const handleBeforeUnload = () => {
+      const activeCallRoom = callRoomIdRef.current;
+      if (isInCallRef.current && activeCallRoom && socket) {
+        try {
+          socket.emit('leave-call', { roomId: activeCallRoom });
+        } catch (e) {}
+      }
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('pagehide', handleBeforeUnload);
 
     socket.on('call-signal', onCallSignal);
     socket.on('user-joined-call', onUserJoinedCall);
@@ -1032,6 +1070,8 @@ export function useWebRTC(socket, emitWithAck) {
     socket.on('call-ended', onCallEnded);
 
     return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pagehide', handleBeforeUnload);
       socket.off('call-signal', onCallSignal);
       socket.off('user-joined-call', onUserJoinedCall);
       socket.off('user-left-call', onUserLeftCall);

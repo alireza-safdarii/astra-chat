@@ -51,7 +51,7 @@ const saveSessionToStorage = (rooms, activeId, user) => {
       const serializable = {};
       for (const [id, r] of Object.entries(rooms)) {
         serializable[id] = {
-          info: r.info,
+          info: r.info ? { ...r.info, activeCall: null } : r.info,
           base64Key: r.base64Key,
           users: r.users || [],
           messages: r.messages || [],
@@ -102,7 +102,13 @@ const loadSessionFromStorage = () => {
 
     let rooms = {};
     if (rawRooms) {
-      rooms = JSON.parse(rawRooms);
+      const parsed = JSON.parse(rawRooms);
+      for (const [id, r] of Object.entries(parsed || {})) {
+        rooms[id] = {
+          ...r,
+          info: r?.info ? { ...r.info, activeCall: null } : r?.info
+        };
+      }
     }
     return { username: user, rooms, activeId, expired: false };
   } catch (e) {
@@ -1234,7 +1240,11 @@ export default function App() {
         const roomData = prev[roomId];
         if (!roomData || !roomData.info?.activeCall) return prev;
         const updatedParticipants = remainingParticipants ||
-          (roomData.info.activeCall.participants || []).filter((p) => p.socketId !== leftUser?.socketId);
+          (roomData.info.activeCall.participants || []).filter(
+            (p) =>
+              p.socketId !== leftUser?.socketId &&
+              (!leftUser?.username || p.username !== leftUser.username)
+          );
         return {
           ...prev,
           [roomId]: {
@@ -1476,6 +1486,11 @@ export default function App() {
   // Handle Leave Room
   const handleLeaveRoom = async (roomId = activeRoomId) => {
     if (!roomId) return;
+    if (isInCall && callRoomId === roomId) {
+      leaveCall();
+      setShowCallModal(false);
+      setIsCallModalMinimized(false);
+    }
     try {
       await emitWithAck('leave-room', { roomId });
       removeRoomKey(roomId);
@@ -1509,6 +1524,11 @@ export default function App() {
 
   // Handle Delete / Destroy Room Permanently (Admin only)
   const handleDeleteRoom = async (roomId) => {
+    if (isInCall && callRoomId === roomId) {
+      leaveCall();
+      setShowCallModal(false);
+      setIsCallModalMinimized(false);
+    }
     try {
       await emitWithAck('delete-room', { roomId });
       removeRoomKey(roomId);
@@ -1989,9 +2009,35 @@ export default function App() {
         onToggleVideo={toggleVideo}
         onToggleScreenShare={toggleScreenShare}
         onLeaveCall={() => {
+          const leavingRoomId = callRoomId;
           leaveCall();
           setShowCallModal(false);
           setIsCallModalMinimized(false);
+          if (leavingRoomId) {
+            setJoinedRooms((prev) => {
+              const roomData = prev[leavingRoomId];
+              if (!roomData || !roomData.info?.activeCall) return prev;
+              const remaining = (roomData.info.activeCall.participants || []).filter(
+                (p) => p.socketId !== socketId && p.username !== username
+              );
+              return {
+                ...prev,
+                [leavingRoomId]: {
+                  ...roomData,
+                  info: {
+                    ...roomData.info,
+                    activeCall: remaining.length === 0
+                      ? null
+                      : {
+                          ...roomData.info.activeCall,
+                          participantCount: remaining.length,
+                          participants: remaining
+                        }
+                  }
+                }
+              };
+            });
+          }
         }}
         devices={devices}
         selectedAudioDevice={selectedAudioDevice}

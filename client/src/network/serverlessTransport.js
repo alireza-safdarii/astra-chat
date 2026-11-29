@@ -347,6 +347,18 @@ export class ServerlessSignalingTransport {
           };
           this.emitLocal('new-message', normalized);
         }
+      } else if (sub === 'dm-call') {
+        if (data.type === 'call-started') {
+          this.emitLocal('call-started', { roomId: data.roomId, call: data.call });
+        } else if (data.type === 'call-ended') {
+          this.emitLocal('call-ended', { roomId: data.roomId });
+        } else if (data.type === 'user-left-call') {
+          this.emitLocal('user-left-call', {
+            roomId: data.roomId,
+            leftUser: data.leftUser,
+            remainingParticipants: data.remainingParticipants
+          });
+        }
       }
       return;
     }
@@ -511,6 +523,20 @@ export class ServerlessSignalingTransport {
               }))
             });
           }
+
+          // Self-healing call participant sync via heartbeat
+          if (data.inCall === false && room.activeCallParticipants?.has(data.socketId)) {
+            room.activeCallParticipants.delete(data.socketId);
+            const remainingParticipants = Array.from(room.activeCallParticipants.values());
+            this.emitLocal('user-left-call', {
+              roomId,
+              leftUser: { socketId: data.socketId, username: data.username },
+              remainingParticipants
+            });
+            if (remainingParticipants.length === 0) {
+              this.emitLocal('call-ended', { roomId });
+            }
+          }
         }
       }
       return;
@@ -609,10 +635,11 @@ export class ServerlessSignalingTransport {
       }
 
       for (const [roomId, room] of this.activeRooms.entries()) {
-        // Send heartbeat
+        // Send heartbeat with live call membership status
         this.publish(`astra/room/${roomId}/heartbeat`, {
           socketId: this.id,
-          username: this.username
+          username: this.username,
+          inCall: this.currentCallRoomId === roomId
         });
 
         // Announce public room periodically (retained so newcomers see it immediately)
@@ -640,6 +667,19 @@ export class ServerlessSignalingTransport {
                 isHost: p.isHost
               }))
             });
+
+            if (room.activeCallParticipants?.has(peerId)) {
+              room.activeCallParticipants.delete(peerId);
+              const remainingParticipants = Array.from(room.activeCallParticipants.values());
+              this.emitLocal('user-left-call', {
+                roomId,
+                leftUser: { socketId: peerId, username: peer.username },
+                remainingParticipants
+              });
+              if (remainingParticipants.length === 0) {
+                this.emitLocal('call-ended', { roomId });
+              }
+            }
           }
         }
       }
@@ -826,6 +866,9 @@ export class ServerlessSignalingTransport {
 
     if (event === 'leave-room') {
       const { roomId } = data;
+      if (this.currentCallRoomId === roomId) {
+        await this.handleEmit('leave-call', { roomId });
+      }
       this.publish(`astra/room/${roomId}/presence`, {
         type: 'user-left',
         socketId: this.id,
@@ -952,19 +995,31 @@ export class ServerlessSignalingTransport {
 
       const participant = { socketId: this.id, username: this.username };
       let room = this.activeRooms.get(roomId);
-      let isNewCall = false;
-      if (room) {
-        room.activeCallParticipants = room.activeCallParticipants || new Map();
-        isNewCall = room.activeCallParticipants.size === 0;
-        room.activeCallParticipants.set(this.id, participant);
+      if (!room) {
+        room = {
+          roomData: { id: roomId, name: roomId, isPrivate: true, isPublic: false },
+          peers: new Map(),
+          activeCallParticipants: new Map()
+        };
+        this.activeRooms.set(roomId, room);
+        this.subscribe(`astra/room/${roomId}/#`);
       }
 
-      const allParticipants = room && room.activeCallParticipants
-        ? Array.from(room.activeCallParticipants.values())
-        : [participant];
+      room.activeCallParticipants = room.activeCallParticipants || new Map();
+      // Remove any stale participant with same username before re-adding
+      for (const [pid, p] of room.activeCallParticipants.entries()) {
+        if (pid !== this.id && p.username === this.username) {
+          room.activeCallParticipants.delete(pid);
+        }
+      }
+
+      const isNewCall = room.activeCallParticipants.size === 0;
+      room.activeCallParticipants.set(this.id, participant);
+
+      const allParticipants = Array.from(room.activeCallParticipants.values());
+      const callInfo = { participantCount: allParticipants.length, participants: allParticipants };
 
       if (isNewCall) {
-        const callInfo = { participantCount: allParticipants.length, participants: allParticipants };
         this.publish(`astra/room/${roomId}/call-events`, {
           type: 'call-started',
           roomId,
@@ -972,6 +1027,21 @@ export class ServerlessSignalingTransport {
           call: callInfo
         });
         this.emitLocal('call-started', { roomId, call: callInfo });
+
+        // If Direct Message call, also notify target user's personal peer topic
+        if (roomId && roomId.startsWith('dm-')) {
+          const parts = roomId.slice(3).split('-');
+          const myLower = (this.username || '').toLowerCase();
+          const targetName = room.roomData?.targetUser || parts.find((p) => p.toLowerCase() !== myLower);
+          if (targetName) {
+            const targetLower = targetName.toLowerCase();
+            for (const [sid, u] of this.knownOnlineUsers.entries()) {
+              if (sid !== this.id && u.username && u.username.toLowerCase() === targetLower) {
+                this.publish(`astra/peer/${sid}/dm-call`, { type: 'call-started', roomId, call: callInfo });
+              }
+            }
+          }
+        }
       } else {
         this.emitLocal('user-joined-call', { roomId, participant });
       }
@@ -1000,6 +1070,11 @@ export class ServerlessSignalingTransport {
       let remainingParticipants = [];
       if (room && room.activeCallParticipants) {
         room.activeCallParticipants.delete(this.id);
+        for (const [pid, p] of room.activeCallParticipants.entries()) {
+          if (p.username === this.username) {
+            room.activeCallParticipants.delete(pid);
+          }
+        }
         remainingParticipants = Array.from(room.activeCallParticipants.values());
       }
 
@@ -1017,6 +1092,20 @@ export class ServerlessSignalingTransport {
           roomId
         });
         this.emitLocal('call-ended', { roomId });
+
+        if (roomId && roomId.startsWith('dm-')) {
+          const parts = roomId.slice(3).split('-');
+          const myLower = (this.username || '').toLowerCase();
+          const targetName = room?.roomData?.targetUser || parts.find((p) => p.toLowerCase() !== myLower);
+          if (targetName) {
+            const targetLower = targetName.toLowerCase();
+            for (const [sid, u] of this.knownOnlineUsers.entries()) {
+              if (sid !== this.id && u.username && u.username.toLowerCase() === targetLower) {
+                this.publish(`astra/peer/${sid}/dm-call`, { type: 'call-ended', roomId });
+              }
+            }
+          }
+        }
       }
       return { success: true };
     }
