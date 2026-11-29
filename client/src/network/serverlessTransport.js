@@ -482,10 +482,12 @@ export class ServerlessSignalingTransport {
             this.emitLocal('call-started', data);
           }
         } else if (data.type === 'call-ended') {
-          if (room && room.activeCallParticipants) {
-            room.activeCallParticipants.clear();
+          if (data.endedBy !== this.id) {
+            if (room && room.activeCallParticipants) {
+              room.activeCallParticipants.clear();
+            }
+            this.emitLocal('call-ended', data);
           }
-          this.emitLocal('call-ended', data);
         }
       } else if (channel === 'file') {
         if (data.sender && data.sender.socketId !== this.id) {
@@ -1089,7 +1091,8 @@ export class ServerlessSignalingTransport {
       if (remainingParticipants.length === 0) {
         this.publish(`astra/room/${roomId}/call-events`, {
           type: 'call-ended',
-          roomId
+          roomId,
+          endedBy: this.id
         });
         this.emitLocal('call-ended', { roomId });
 

@@ -1143,6 +1143,7 @@ export default function App() {
     };
 
     const onCallStarted = ({ roomId, call }) => {
+      let didStartNew = false;
       setJoinedRooms((prev) => {
         let roomData = prev[roomId];
         if (!roomData) {
@@ -1168,43 +1169,54 @@ export default function App() {
             return prev;
           }
         }
+        const alreadyActive = Boolean(roomData.info?.activeCall);
+        if (!alreadyActive) didStartNew = true;
         return {
           ...prev,
           [roomId]: {
             ...roomData,
             info: { ...roomData.info, activeCall: call },
-            messages: [
-              ...(roomData.messages || []),
-              {
-                id: `sys-call-start-${Date.now()}`,
-                isSystem: true,
-                text: '📞 Voice/Video call started in this conversation.'
-              }
-            ]
+            messages: alreadyActive
+              ? (roomData.messages || [])
+              : [
+                  ...(roomData.messages || []),
+                  {
+                    id: `sys-call-start-${Date.now()}`,
+                    isSystem: true,
+                    text: '📞 Voice/Video call started in this conversation.'
+                  }
+                ]
           }
         };
       });
-      addToast('A call has started in this conversation.', 'info');
-      if (soundEnabledRef.current) playNotificationSound();
+      if (didStartNew) {
+        addToast('A call has started in this conversation.', 'info');
+        if (soundEnabledRef.current) playNotificationSound();
+      }
     };
 
     const onCallEnded = ({ roomId }) => {
       setJoinedRooms((prev) => {
         const roomData = prev[roomId];
-        if (!roomData) return prev;
+        if (!roomData || !roomData.info?.activeCall) return prev;
+        const msgs = roomData.messages || [];
+        const lastMsg = msgs[msgs.length - 1];
+        const alreadyLoggedEnd = lastMsg?.isSystem && lastMsg?.text === '🔴 Call ended.';
         return {
           ...prev,
           [roomId]: {
             ...roomData,
             info: { ...roomData.info, activeCall: null },
-            messages: [
-              ...roomData.messages,
-              {
-                id: `sys-call-end-${Date.now()}`,
-                isSystem: true,
-                text: '🔴 Call ended.'
-              }
-            ]
+            messages: alreadyLoggedEnd
+              ? msgs
+              : [
+                  ...msgs,
+                  {
+                    id: `sys-call-end-${Date.now()}`,
+                    isSystem: true,
+                    text: '🔴 Call ended.'
+                  }
+                ]
           }
         };
       });
@@ -2020,6 +2032,9 @@ export default function App() {
               const remaining = (roomData.info.activeCall.participants || []).filter(
                 (p) => p.socketId !== socketId && p.username !== username
               );
+              const msgs = roomData.messages || [];
+              const lastMsg = msgs[msgs.length - 1];
+              const alreadyLoggedEnd = lastMsg?.isSystem && lastMsg?.text === '🔴 Call ended.';
               return {
                 ...prev,
                 [leavingRoomId]: {
@@ -2033,7 +2048,17 @@ export default function App() {
                           participantCount: remaining.length,
                           participants: remaining
                         }
-                  }
+                  },
+                  messages: remaining.length === 0 && !alreadyLoggedEnd
+                    ? [
+                        ...msgs,
+                        {
+                          id: `sys-call-end-${Date.now()}`,
+                          isSystem: true,
+                          text: '🔴 Call ended.'
+                        }
+                      ]
+                    : msgs
                 }
               };
             });
