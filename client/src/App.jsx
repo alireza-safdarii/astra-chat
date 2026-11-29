@@ -754,7 +754,9 @@ export default function App() {
         // Fallback to REST endpoint
       }
       try {
+        if (window.location.hostname.endsWith('github.io')) return;
         const res = await fetch('/api/rooms');
+        if (!res.ok) return;
         const rooms = await res.json();
         if (Array.isArray(rooms)) {
           setPublicRooms(rooms);
@@ -1452,7 +1454,9 @@ export default function App() {
       // Fallback to REST endpoint
     }
     try {
+      if (window.location.hostname.endsWith('github.io')) return;
       const res = await fetch('/api/rooms');
+      if (!res.ok) return;
       const rooms = await res.json();
       if (Array.isArray(rooms)) {
         setPublicRooms(rooms);

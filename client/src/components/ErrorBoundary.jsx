@@ -15,19 +15,51 @@ export default class ErrorBoundary extends React.Component {
     this.setState({ errorInfo });
     console.error('[Astra Crash Caught by ErrorBoundary]:', error, errorInfo);
 
-    // Report unhandled React error to Sentry-like admin monitoring
+    const errPayload = {
+      id: `crash_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      type: 'unhandled',
+      category: 'RUNTIME_EXCEPTION',
+      severity: 'HIGH',
+      mitreTactic: 'TA0040 Impact',
+      mitreId: 'T1499.004 (Application Crash / Memory Fault)',
+      rootCause: 'Unhandled React component render exception caught by ErrorBoundary.',
+      reproduction: 'Inspect stack trace in incident details.',
+      message: error?.message || 'React Render Crash',
+      stack: error?.stack || errorInfo?.componentStack || '',
+      source: 'client-react',
+      sourceIp: 'Browser Edge',
+      userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : 'Browser',
+      actionTaken: 'ISOLATED_BY_BOUNDARY',
+      occurrences: 1,
+      firstSeen: Date.now(),
+      lastSeen: Date.now(),
+      affectedUserCount: 1
+    };
+
+    // Always store in client edge telemetry
     try {
-      fetch('/api/admin/log-error', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          type: 'unhandled',
-          message: error?.message || 'React Render Crash',
-          stack: error?.stack || errorInfo?.componentStack || '',
-          source: 'client-react',
-          context: { componentStack: errorInfo?.componentStack }
-        })
-      }).catch(() => {});
+      const raw = sessionStorage.getItem('astra_client_telemetry');
+      const list = raw ? JSON.parse(raw) : [];
+      list.unshift(errPayload);
+      sessionStorage.setItem('astra_client_telemetry', JSON.stringify(list.slice(0, 100)));
+    } catch (e) {}
+
+    // Report unhandled React error to server if available
+    try {
+      const isGithub = typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
+      if (!isGithub) {
+        fetch('/api/admin/log-error', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            type: 'unhandled',
+            message: errPayload.message,
+            stack: errPayload.stack,
+            source: 'client-react',
+            context: { componentStack: errorInfo?.componentStack }
+          })
+        }).catch(() => {});
+      }
     } catch (e) {}
   }
 
@@ -38,6 +70,8 @@ export default class ErrorBoundary extends React.Component {
   handleResetState = () => {
     try {
       sessionStorage.removeItem('telecrypt_active_room_id');
+      sessionStorage.removeItem('astra_troll_mode');
+      sessionStorage.removeItem('astra_failed_attempts');
       window.location.reload();
     } catch (e) {
       window.location.reload();
@@ -56,9 +90,15 @@ export default class ErrorBoundary extends React.Component {
             Something went wrong
           </h2>
 
-          <p className="text-xs sm:text-sm text-gray-400 max-w-md text-center mb-6 leading-relaxed">
+          <p className="text-xs sm:text-sm text-gray-400 max-w-md text-center mb-4 leading-relaxed">
             An unexpected error occurred during rendering. Astra Chat isolated the issue to protect your end-to-end encrypted session.
           </p>
+
+          {this.state.error?.message && (
+            <div className="max-w-md w-full mb-5 p-2.5 rounded-xl bg-gray-950 border border-rose-900/50 text-[11px] font-mono text-rose-300 break-words text-center">
+              {this.state.error.message}
+            </div>
+          )}
 
           <div className="flex items-center gap-3">
             <button
