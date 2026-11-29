@@ -914,7 +914,10 @@ export default function App() {
     };
 
     const onNewMessage = async (envelope) => {
-      const { id, roomId, sender, iv, ciphertext, timestamp } = envelope;
+      const { id, roomId, iv, ciphertext, timestamp } = envelope;
+      const sender = typeof envelope.sender === 'object' && envelope.sender !== null
+        ? (envelope.sender.username || 'Anonymous')
+        : (envelope.sender || 'Anonymous');
 
       // Ignore incoming messages from blocked users
       if (blockedUsersRef.current.includes(sender)) {

@@ -102,51 +102,57 @@ export function createClientPuzzleChallenge() {
   const width = 320;
   const height = 160;
   const pieceSize = 44;
+  const margin = 12;
+  const pieceBoxSize = pieceSize + margin * 2; // 68px
 
-  const minX = 70;
-  const maxX = width - pieceSize - 20;
+  const minX = 75;
+  const maxX = width - pieceSize - 25;
   const targetX = Math.floor(Math.random() * (maxX - minX + 1)) + minX;
 
   const minY = 20;
-  const maxY = height - pieceSize - 20;
+  const maxY = height - pieceSize - 25;
   const targetY = Math.floor(Math.random() * (maxY - minY + 1)) + minY;
 
   const seed = Math.floor(Math.random() * 1000000);
   const cosmic = generateCosmicArt(width, height, seed);
-  const jigsaw = getJigsawPath(targetX, targetY, pieceSize, pieceSize);
+  const jigsawHolePath = getJigsawPath(targetX, targetY, pieceSize, pieceSize);
+  const jigsawPiecePath = getJigsawPath(margin, margin, pieceSize, pieceSize);
+  const challengeId = `client_ch_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+  const shortId = challengeId.slice(-6);
 
-  const backgroundSvg = `
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="100%" height="100%">
+  const bgSvg = `
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" style="width:100%;height:100%;display:block;" preserveAspectRatio="none">
       ${cosmic.defs}
       <g>
         ${cosmic.elements}
       </g>
       <!-- Shadow Slot -->
-      <path d="${jigsaw}" fill="rgba(0, 0, 0, 0.65)" stroke="rgba(255, 255, 255, 0.4)" stroke-width="1.5" stroke-dasharray="4,2" />
+      <path d="${jigsawHolePath}" fill="rgba(0, 0, 0, 0.72)" stroke="rgba(255, 255, 255, 0.4)" stroke-width="2" stroke-dasharray="4,4" />
     </svg>
   `.replace(/\s+/g, ' ').trim();
 
-  // Floating piece
-  const pieceClipPath = getJigsawPath(targetX, targetY, pieceSize, pieceSize);
+  // Floating Puzzle Piece SVG
   const pieceSvg = `
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="100%" height="100%">
-      ${cosmic.defs}
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${pieceBoxSize} ${pieceBoxSize}" style="width:100%;height:100%;display:block;" preserveAspectRatio="none">
       <defs>
-        <clipPath id="puzzlePieceClip">
-          <path d="${pieceClipPath}" />
+        ${cosmic.defs}
+        <clipPath id="pieceClip_${shortId}">
+          <path d="${jigsawPiecePath}" />
         </clipPath>
-        <filter id="pieceDropShadow" x="-15%" y="-15%" width="130%" height="130%">
-          <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#000" flood-opacity="0.8" />
+        <filter id="pieceGlow_${shortId}" x="-30%" y="-30%" width="160%" height="160%">
+          <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#000000" flood-opacity="0.9" />
         </filter>
       </defs>
-      <g clip-path="url(#puzzlePieceClip)" filter="url(#pieceDropShadow)">
-        ${cosmic.elements}
+      <g filter="url(#pieceGlow_${shortId})">
+        <g clip-path="url(#pieceClip_${shortId})">
+          <g transform="translate(-${targetX - margin}, -${targetY - margin})">
+            ${cosmic.elements}
+          </g>
+        </g>
+        <path d="${jigsawPiecePath}" fill="none" stroke="#38bdf8" stroke-width="2" />
       </g>
-      <path d="${pieceClipPath}" fill="none" stroke="rgba(255, 255, 255, 0.85)" stroke-width="1.8" />
     </svg>
   `.replace(/\s+/g, ' ').trim();
-
-  const challengeId = `client_ch_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
 
   // Store in memory for client verification
   window._astra_active_challenge = {
@@ -163,8 +169,10 @@ export function createClientPuzzleChallenge() {
     width,
     height,
     pieceSize,
+    margin,
+    pieceBoxSize,
     targetY,
-    backgroundSvg,
+    bgSvg,
     pieceSvg,
     timestamp: Date.now(),
     isClientGenerated: true

@@ -380,8 +380,14 @@ export class ServerlessSignalingTransport {
           }
         }
       } else if (channel === 'messages') {
-        if (data.sender && data.sender.socketId !== this.id) {
-          this.emitLocal('new-message', data);
+        const senderSid = data.senderSocketId || data.sender?.socketId;
+        if (senderSid !== this.id) {
+          const normalized = {
+            ...data,
+            sender: typeof data.sender === 'object' && data.sender !== null ? data.sender.username : data.sender,
+            senderSocketId: senderSid
+          };
+          this.emitLocal('new-message', normalized);
         }
       } else if (channel === 'delete-message') {
         this.emitLocal('message-deleted', data);
@@ -479,12 +485,18 @@ export class ServerlessSignalingTransport {
     // 3. Public Rooms Channel
     if (topic === 'astra/public/rooms') {
       if (data && data.roomId) {
+        const existing = this.knownPublicRooms.get(data.roomId) || {};
         this.knownPublicRooms.set(data.roomId, {
+          ...existing,
           id: data.roomId,
-          name: data.name,
+          name: data.name || existing.name || data.roomId,
+          emoji: data.emoji || existing.emoji || '💬',
           isPrivate: false,
-          userCount: data.userCount || 1,
-          createdAt: data.createdAt || Date.now(),
+          isPublic: true,
+          hasPassphrase: data.hasPassphrase !== undefined ? Boolean(data.hasPassphrase) : Boolean(existing.hasPassphrase),
+          publicKey: data.publicKey !== undefined ? data.publicKey : (existing.publicKey || null),
+          userCount: data.userCount || existing.userCount || 1,
+          createdAt: data.createdAt || existing.createdAt || Date.now(),
           lastAnnounced: Date.now()
         });
         this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
@@ -517,6 +529,9 @@ export class ServerlessSignalingTransport {
           this.publish('astra/public/rooms', {
             roomId,
             name: room.roomData.name,
+            emoji: room.roomData.emoji || '💬',
+            hasPassphrase: Boolean(room.roomData.hasPassphrase),
+            publicKey: room.roomData.publicKey || null,
             userCount: room.peers.size + 1,
             createdAt: room.roomData.createdAt
           });
@@ -596,11 +611,16 @@ export class ServerlessSignalingTransport {
 
     if (event === 'create-room') {
       const roomId = data.roomId || `room_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      const isPublic = data.isPublic !== undefined ? Boolean(data.isPublic) : !Boolean(data.isPrivate);
       const room = {
         id: roomId,
         name: data.name || roomId,
-        isPrivate: Boolean(data.isPrivate),
-        isPublic: !Boolean(data.isPrivate),
+        emoji: data.emoji || '💬',
+        isPrivate: !isPublic,
+        isPublic,
+        hasPassphrase: Boolean(data.hasPassphrase),
+        publicKey: data.publicKey || null,
+        userCount: 1,
         hostId: this.id,
         createdAt: Date.now(),
         users: [{ socketId: this.id, username: this.username, isAdmin: true, isHost: true }],
@@ -619,10 +639,26 @@ export class ServerlessSignalingTransport {
         user: { socketId: this.id, username: this.username, isHost: true, isAdmin: true }
       });
 
-      if (!room.isPrivate) {
+      if (isPublic) {
+        this.knownPublicRooms.set(roomId, {
+          id: roomId,
+          name: room.name,
+          emoji: room.emoji,
+          isPrivate: false,
+          isPublic: true,
+          hasPassphrase: room.hasPassphrase,
+          publicKey: room.publicKey,
+          userCount: 1,
+          createdAt: room.createdAt,
+          lastAnnounced: Date.now()
+        });
+        this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
         this.publish('astra/public/rooms', {
           roomId,
           name: room.name,
+          emoji: room.emoji,
+          hasPassphrase: room.hasPassphrase,
+          publicKey: room.publicKey,
           userCount: 1,
           createdAt: room.createdAt
         });
@@ -695,24 +731,22 @@ export class ServerlessSignalingTransport {
     }
 
     if (event === 'send-message') {
-      const { roomId, encryptedData, iv, ephemeralTime } = data;
+      const { roomId, payload, encryptedData, iv, ephemeralTime } = data;
       const message = {
+        id: payload?.id || `msg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
         roomId,
-        encryptedData,
-        iv,
+        sender: this.username || 'Anonymous',
+        senderSocketId: this.id,
+        iv: payload?.iv || iv,
+        ciphertext: payload?.ciphertext || encryptedData,
         ephemeralTime: ephemeralTime || 0,
-        sender: {
-          socketId: this.id,
-          username: this.username
-        },
-        id: `msg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-        timestamp: Date.now()
+        timestamp: payload?.clientTimestamp || Date.now()
       };
 
       this.publish(`astra/room/${roomId}/messages`, message);
       // Dispatch locally immediately so sender doesn't wait
       this.emitLocal('new-message', message);
-      return { success: true };
+      return { success: true, id: message.id, timestamp: message.timestamp };
     }
 
     if (event === 'delete-message') {
