@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useState, useEffect, useLayoutEffect, useCallback } from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App.jsx';
+import LandingPage from './components/LandingPage.jsx';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
 import './index.css';
 
@@ -58,10 +59,95 @@ window.addEventListener('unhandledrejection', (event) => {
   });
 });
 
+function getRouteFlags() {
+  const hash = (window.location.hash || '').toLowerCase();
+  const path = (window.location.pathname || '').toLowerCase().replace(/\/+$/, '');
+  const search = (window.location.search || '').toLowerCase();
+
+  const isAdminRoute =
+    hash === '#astravistababy' ||
+    hash === '#admin' ||
+    path.endsWith('/astravistababy') ||
+    path.endsWith('/admin');
+
+  const isInviteRoute =
+    hash.includes('room=') ||
+    hash.includes('invite=') ||
+    hash.startsWith('#dm=') ||
+    search.includes('invite=') ||
+    search.includes('room=');
+
+  const isExplicitChat =
+    hash === '#chat' ||
+    hash.startsWith('#chat?') ||
+    search.includes('chat=1');
+
+  return { hash, isAdminRoute, isInviteRoute, isExplicitChat };
+}
+
+function shouldOpenChatForLocation() {
+  const { isAdminRoute, isInviteRoute, isExplicitChat } = getRouteFlags();
+  return isAdminRoute || isInviteRoute || isExplicitChat;
+}
+
+function RootRouter() {
+  const [showChat, setShowChat] = useState(shouldOpenChatForLocation);
+
+  useLayoutEffect(() => {
+    const html = document.documentElement;
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+
+    if (showChat) {
+      html.classList.add('astra-chat-mode');
+      window.scrollTo(0, 0);
+      document.title = 'Astra Chat | Ephemeral End-to-End Encrypted Web Chat';
+      if (themeMeta) themeMeta.setAttribute('content', '#18222d');
+    } else {
+      html.classList.remove('astra-chat-mode');
+      html.classList.remove('dark');
+      document.title = 'Astra Chat — Private conversations, here for now';
+      if (themeMeta) themeMeta.setAttribute('content', '#f7f6f2');
+    }
+  }, [showChat]);
+
+  useEffect(() => {
+    const syncRoute = () => {
+      const { hash, isAdminRoute, isInviteRoute, isExplicitChat } = getRouteFlags();
+      if (isAdminRoute || isInviteRoute || isExplicitChat) {
+        setShowChat(true);
+      } else if (!hash || hash === '#features' || hash === '#setup' || hash === '#top') {
+        setShowChat(false);
+      }
+    };
+
+    window.addEventListener('hashchange', syncRoute);
+    window.addEventListener('popstate', syncRoute);
+    return () => {
+      window.removeEventListener('hashchange', syncRoute);
+      window.removeEventListener('popstate', syncRoute);
+    };
+  }, []);
+
+  const handleEnterChat = useCallback(() => {
+    const { isAdminRoute, isInviteRoute } = getRouteFlags();
+    if (!isAdminRoute && !isInviteRoute) {
+      const nextUrl = `${window.location.pathname}${window.location.search}#chat`;
+      window.history.pushState({ astraView: 'chat' }, '', nextUrl);
+    }
+    setShowChat(true);
+  }, []);
+
+  if (showChat) {
+    return <App />;
+  }
+
+  return <LandingPage onEnterChat={handleEnterChat} />;
+}
+
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
     <ErrorBoundary>
-      <App />
+      <RootRouter />
     </ErrorBoundary>
   </React.StrictMode>
 );
