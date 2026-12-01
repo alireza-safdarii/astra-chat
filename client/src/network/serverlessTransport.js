@@ -15,6 +15,11 @@ const PUBLIC_BROKERS = [
   'wss://test.mosquitto.org:8081'
 ];
 
+const RATE_LIMIT_MAX_MESSAGES = 5;
+const RATE_LIMIT_WINDOW_MS = 3000;
+const INBOUND_FLOOD_MAX_MESSAGES = 8;
+const MAX_MESSAGE_PAYLOAD_BYTES = 64 * 1024;
+
 // Helper: MQTT variable length integer encoder
 function encodeRemainingLength(length) {
   const bytes = [];
@@ -81,6 +86,8 @@ export class ServerlessSignalingTransport {
     this.activeRooms = new Map(); // roomId -> { roomData, peers: Map(peerId -> { lastSeen, username }) }
     this.knownPublicRooms = new Map();
     this.knownOnlineUsers = new Map(); // socketId -> { socketId, username, rooms, lastSeen }
+    this.outboundMsgTimestamps = [];
+    this.inboundMsgTimestamps = new Map(); // senderSocketId -> number[]
 
     if (typeof window !== 'undefined') {
       this._unloadHandler = () => this.cleanupBeforeUnload();
@@ -89,6 +96,90 @@ export class ServerlessSignalingTransport {
     }
 
     this.connect();
+  }
+
+  /** Sliding-window rate limit check matching server config (5 msgs / 3s). */
+  checkSlidingRateLimit(timestamps, limit = RATE_LIMIT_MAX_MESSAGES, windowMs = RATE_LIMIT_WINDOW_MS) {
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    while (timestamps.length > 0 && timestamps[0] <= cutoff) {
+      timestamps.shift();
+    }
+    if (timestamps.length >= limit) {
+      const retryAfterMs = Math.max(250, timestamps[0] + windowMs - now);
+      return { allowed: false, retryAfterMs };
+    }
+    timestamps.push(now);
+    return { allowed: true, retryAfterMs: 0 };
+  }
+
+  /** Record anti-spam / resource abuse telemetry for the Serverless Edge Admin Radar. */
+  recordAntiSpamTelemetry(message, roomId = '') {
+    try {
+      if (typeof sessionStorage === 'undefined') return;
+      const raw = sessionStorage.getItem('astra_client_telemetry');
+      const list = raw ? JSON.parse(raw) : [];
+      const now = Date.now();
+      const recent = list.find((item) => item.category === 'RESOURCE_ABUSE' && item.message === message);
+      if (recent) {
+        recent.occurrences = (recent.occurrences || 1) + 1;
+        recent.lastSeen = now;
+      } else {
+        list.unshift({
+          id: `edge_spam_${now}_${Math.random().toString(36).slice(2, 7)}`,
+          type: 'logical',
+          category: 'RESOURCE_ABUSE',
+          severity: 'WARNING',
+          mitreTactic: 'TA0040 Impact',
+          mitreId: 'T1499 (Endpoint Denial of Service)',
+          rootCause: 'Client exceeded anti-spam rate limit (5 msgs / 3s) or 64 KB payload threshold.',
+          reproduction: 'Send more than 5 encrypted messages within 3 seconds.',
+          message,
+          sourceIp: 'Browser Edge (Client)',
+          actionTaken: 'RATE_LIMITED',
+          source: 'serverless-transport',
+          occurrences: 1,
+          firstSeen: now,
+          lastSeen: now,
+          affectedUserCount: 1,
+          context: { roomId }
+        });
+      }
+      sessionStorage.setItem('astra_client_telemetry', JSON.stringify(list.slice(0, 100)));
+    } catch {}
+  }
+
+  /** Validate inbound message size & per-sender rate before dispatching to UI. */
+  dispatchInboundMessage(data) {
+    if (!data || typeof data !== 'object') return;
+    const senderSid = data.senderSocketId || data.sender?.socketId;
+    if (senderSid === this.id) return;
+
+    const cipherLen = typeof data.ciphertext === 'string' ? data.ciphertext.length : 0;
+    if (cipherLen > MAX_MESSAGE_PAYLOAD_BYTES) return;
+
+    if (senderSid) {
+      let bucket = this.inboundMsgTimestamps.get(senderSid);
+      if (!bucket) {
+        bucket = [];
+        this.inboundMsgTimestamps.set(senderSid, bucket);
+      }
+      const rateCheck = this.checkSlidingRateLimit(bucket, INBOUND_FLOOD_MAX_MESSAGES, RATE_LIMIT_WINDOW_MS);
+      if (!rateCheck.allowed) {
+        this.recordAntiSpamTelemetry(
+          `Blocked inbound message flood from peer ${senderSid}`,
+          data.roomId || ''
+        );
+        return;
+      }
+    }
+
+    const normalized = {
+      ...data,
+      sender: typeof data.sender === 'object' && data.sender !== null ? data.sender.username : data.sender,
+      senderSocketId: senderSid
+    };
+    this.emitLocal('new-message', normalized);
   }
 
   /** Publish updated public room directory metadata (locally + MQTT retained). */
@@ -432,15 +523,7 @@ export class ServerlessSignalingTransport {
           }
         }
       } else if (sub === 'dm') {
-        const senderSid = data.senderSocketId || data.sender?.socketId;
-        if (senderSid !== this.id) {
-          const normalized = {
-            ...data,
-            sender: typeof data.sender === 'object' && data.sender !== null ? data.sender.username : data.sender,
-            senderSocketId: senderSid
-          };
-          this.emitLocal('new-message', normalized);
-        }
+        this.dispatchInboundMessage(data);
       } else if (sub === 'dm-call') {
         if (data.type === 'call-started') {
           this.emitLocal('call-started', { roomId: data.roomId, call: data.call });
@@ -539,15 +622,7 @@ export class ServerlessSignalingTransport {
           }
         }
       } else if (channel === 'messages') {
-        const senderSid = data.senderSocketId || data.sender?.socketId;
-        if (senderSid !== this.id) {
-          const normalized = {
-            ...data,
-            sender: typeof data.sender === 'object' && data.sender !== null ? data.sender.username : data.sender,
-            senderSocketId: senderSid
-          };
-          this.emitLocal('new-message', normalized);
-        }
+        this.dispatchInboundMessage(data);
       } else if (channel === 'delete-message') {
         this.emitLocal('message-deleted', data);
       } else if (channel === 'edit-message') {
@@ -1035,6 +1110,28 @@ export class ServerlessSignalingTransport {
 
     if (event === 'send-message') {
       const { roomId, payload, encryptedData, iv, ephemeralTime } = data;
+      const cipherVal = payload?.ciphertext || encryptedData || '';
+      if (typeof cipherVal === 'string' && cipherVal.length > MAX_MESSAGE_PAYLOAD_BYTES) {
+        return {
+          error: 'PAYLOAD_TOO_LARGE',
+          message: 'Encrypted payload exceeds 64 KB limit.'
+        };
+      }
+
+      const rateCheck = this.checkSlidingRateLimit(
+        this.outboundMsgTimestamps,
+        RATE_LIMIT_MAX_MESSAGES,
+        RATE_LIMIT_WINDOW_MS
+      );
+      if (!rateCheck.allowed) {
+        this.recordAntiSpamTelemetry(`Anti-spam rate limit triggered in room ${roomId}`, roomId);
+        return {
+          error: 'RATE_LIMITED',
+          retryAfterMs: rateCheck.retryAfterMs,
+          message: 'Anti-spam: Message rate limit exceeded (max 5 msgs / 3s). Please wait a few seconds before sending again.'
+        };
+      }
+
       const message = {
         id: payload?.id || `msg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
         roomId,

@@ -34,7 +34,7 @@ import CallBanner from './CallBanner';
 import ChatSettingsModal from './ChatSettingsModal';
 import P2PFileTransferBubble from './P2PFileTransferBubble';
 import FileTransferModal from './FileTransferModal';
-import { getAvatarGradient, getInitials, copyToClipboard, getUsernameColor } from '../utils/helpers';
+import { getAvatarGradient, getInitials, copyToClipboard, getUsernameColor, getFieldBorderClass } from '../utils/helpers';
 
 export default function ChatArea({
   room,
@@ -77,7 +77,8 @@ export default function ChatArea({
   p2pTransfers = {},
   onAcceptP2PFile,
   onDeclineP2PFile,
-  onCancelP2PFile
+  onCancelP2PFile,
+  spamCooldownSeconds = 0
 }) {
   const [inputText, setInputText] = useState('');
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
@@ -223,15 +224,21 @@ export default function ChatArea({
   };
 
   // Handle send or edit message
-  const handleSend = () => {
+  const handleSend = async () => {
     const trimmed = inputText.trim();
     if (!trimmed) return;
+
+    if (spamCooldownSeconds > 0) {
+      addToast?.(`Anti-spam cooldown: please wait ${spamCooldownSeconds}s.`, 'error');
+      return;
+    }
+
+    const replySnapshot = replyingTo;
 
     if (editingMessage) {
       onEditMessage?.(editingMessage.id, trimmed);
       setEditingMessage(null);
     } else {
-      onSendMessage(trimmed, replyingTo);
       setReplyingTo(null);
     }
 
@@ -245,6 +252,14 @@ export default function ChatArea({
     if (onTyping) {
       if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
       onTyping(false);
+    }
+
+    if (!editingMessage) {
+      const sent = await onSendMessage(trimmed, replySnapshot);
+      if (sent === false) {
+        setInputText((curr) => curr || trimmed);
+        if (replySnapshot) setReplyingTo((curr) => curr || replySnapshot);
+      }
     }
   };
 
@@ -801,6 +816,15 @@ export default function ChatArea({
           </div>
         )}
 
+        {spamCooldownSeconds > 0 && (
+          <div className="flex items-center justify-between bg-rose-500/10 border border-rose-500/30 text-rose-500 rounded-xl px-3 py-1.5 mb-2 max-w-4xl mx-auto text-xs font-medium animate-fade-in">
+            <span className="flex items-center gap-1.5">
+              <Shield className="w-3.5 h-3.5 shrink-0" />
+              <span>Anti-spam cooldown active — wait {spamCooldownSeconds}s before sending again.</span>
+            </span>
+          </div>
+        )}
+
         <div className="flex items-end gap-1.5 sm:gap-2 max-w-4xl mx-auto">
           {/* P2P File Attachment Trigger (Max 1 GB - Zero Server Storage) */}
           <button
@@ -834,7 +858,12 @@ export default function ChatArea({
           </button>
 
           {/* Textarea Input */}
-          <div className="flex-1 bg-gray-100 dark:bg-tg-dark-panel rounded-2xl border border-transparent focus-within:border-tg-blue transition-all px-3 py-2 flex items-center min-h-[42px]">
+          <div
+            className={`flex-1 rounded-2xl border transition-all px-3 py-2 flex items-center min-h-[42px] ${getFieldBorderClass(
+              spamCooldownSeconds > 0,
+              'bg-gray-100 dark:bg-tg-dark-panel border-transparent focus-within:border-tg-blue'
+            )}`}
+          >
             <textarea
               ref={textareaRef}
               rows={1}
@@ -857,13 +886,13 @@ export default function ChatArea({
           <button
             type="button"
             onClick={handleSend}
-            disabled={!inputText.trim() || Boolean(isUserBlocked)}
+            disabled={!inputText.trim() || Boolean(isUserBlocked) || spamCooldownSeconds > 0}
             className={`p-2.5 min-w-[42px] min-h-[42px] rounded-xl transition-all shrink-0 flex items-center justify-center ${
-              inputText.trim() && !isUserBlocked
+              inputText.trim() && !isUserBlocked && spamCooldownSeconds === 0
                 ? 'bg-tg-blue hover:bg-tg-blue-hover text-white shadow-md active:scale-95'
                 : 'bg-gray-200 dark:bg-tg-dark-panel text-gray-400 dark:text-gray-600 cursor-not-allowed'
             }`}
-            title="Send message"
+            title={spamCooldownSeconds > 0 ? `Wait ${spamCooldownSeconds}s (anti-spam)` : 'Send message'}
           >
             <Send className="w-5 h-5" />
           </button>

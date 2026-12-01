@@ -812,6 +812,20 @@ io.on('connection', (socket) => {
     });
 
     if (result.error) {
+      if (result.error === 'RATE_LIMITED') {
+        const sess = roomManager.getUserSession(socket.id);
+        logAdminError({
+          type: 'logical',
+          message: `Anti-spam rate limit triggered in room ${roomId}`,
+          source: 'server',
+          context: {
+            roomId,
+            ip: socket.handshake?.address || '127.0.0.1',
+            actionTaken: 'RATE_LIMITED'
+          },
+          userId: sess?.username || socket.id
+        });
+      }
       if (typeof callback === 'function') callback(result);
       return;
     }

@@ -681,9 +681,11 @@ class RoomManager {
       const windowStart = now - RATE_LIMIT.WINDOW_MS;
       session.rateLimiter.timestamps = session.rateLimiter.timestamps.filter(t => t > windowStart);
       if (session.rateLimiter.timestamps.length >= RATE_LIMIT.MAX_MESSAGES) {
+        const retryAfterMs = Math.max(250, session.rateLimiter.timestamps[0] + RATE_LIMIT.WINDOW_MS - now);
         return {
           error: 'RATE_LIMITED',
-          message: 'Message rate limit exceeded. Please wait a few seconds before sending again.'
+          retryAfterMs,
+          message: 'Anti-spam: Message rate limit exceeded (max 5 msgs / 3s). Please wait a few seconds before sending again.'
         };
       }
       session.rateLimiter.timestamps.push(now);

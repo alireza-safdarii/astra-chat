@@ -197,6 +197,29 @@ export default function App() {
   }, [username]);
 
   const joiningRoomsRef = useRef(new Set());
+  const recentMsgTimestampsRef = useRef([]);
+  const spamToastAtRef = useRef(0);
+  const [spamCooldownUntil, setSpamCooldownUntil] = useState(0);
+  const [spamCooldownSeconds, setSpamCooldownSeconds] = useState(0);
+
+  useEffect(() => {
+    if (!spamCooldownUntil) {
+      setSpamCooldownSeconds(0);
+      return;
+    }
+    const updateRemaining = () => {
+      const remMs = spamCooldownUntil - Date.now();
+      if (remMs <= 0) {
+        setSpamCooldownUntil(0);
+        setSpamCooldownSeconds(0);
+      } else {
+        setSpamCooldownSeconds(Math.ceil(remMs / 1000));
+      }
+    };
+    updateRemaining();
+    const timer = setInterval(updateRemaining, 250);
+    return () => clearInterval(timer);
+  }, [spamCooldownUntil]);
 
   // Add toast helper
   const addToast = useCallback((message, type = 'info') => {
@@ -1619,12 +1642,36 @@ export default function App() {
     }
   };
 
-  // Handle Send Encrypted Message with Reply support
+  // Handle Send Encrypted Message with Anti-Spam + Reply support
   const handleSendMessage = async (plaintext, replyTo = null) => {
-    if (!activeRoomId || !plaintext.trim()) return;
+    if (!activeRoomId || !plaintext.trim()) return false;
 
     const roomData = joinedRooms[activeRoomId];
-    if (!roomData) return;
+    if (!roomData) return false;
+
+    const now = Date.now();
+    if (spamCooldownUntil && now < spamCooldownUntil) {
+      if (now - spamToastAtRef.current > 1500) {
+        spamToastAtRef.current = now;
+        addToast(
+          `Anti-spam: Please wait ${Math.ceil((spamCooldownUntil - now) / 1000)}s before sending.`,
+          'error'
+        );
+      }
+      return false;
+    }
+
+    const windowStart = now - 3000;
+    recentMsgTimestampsRef.current = recentMsgTimestampsRef.current.filter((t) => t > windowStart);
+    if (recentMsgTimestampsRef.current.length >= 5) {
+      const waitMs = Math.max(1000, recentMsgTimestampsRef.current[0] + 3000 - now);
+      setSpamCooldownUntil(now + waitMs);
+      if (now - spamToastAtRef.current > 1500) {
+        spamToastAtRef.current = now;
+        addToast('Anti-spam: Too many messages sent (max 5 in 3s). Please wait a moment.', 'error');
+      }
+      return false;
+    }
 
     try {
       const key = roomData.key || getRoomKey(activeRoomId);
@@ -1641,6 +1688,8 @@ export default function App() {
       // Web Crypto API AES-256-GCM Encryption before transmission
       const { iv, ciphertext } = await encryptMessage(key, JSON.stringify(payloadObj));
 
+      recentMsgTimestampsRef.current.push(Date.now());
+
       const messagePayload = {
         id: `msg-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
         iv,
@@ -1652,8 +1701,14 @@ export default function App() {
         roomId: activeRoomId,
         payload: messagePayload
       });
+      return true;
     } catch (err) {
-      addToast(err.message || 'Error sending message.', 'error');
+      const errMsg = err?.message || 'Error sending message.';
+      if (errMsg.toLowerCase().includes('rate limit') || errMsg.toLowerCase().includes('anti-spam')) {
+        setSpamCooldownUntil((prev) => Math.max(prev, Date.now() + 3000));
+      }
+      addToast(errMsg, 'error');
+      return false;
     }
   };
 
@@ -1971,6 +2026,7 @@ export default function App() {
         onAcceptP2PFile={acceptFileTransfer}
         onDeclineP2PFile={declineFileTransfer}
         onCancelP2PFile={cancelFileTransfer}
+        spamCooldownSeconds={spamCooldownSeconds}
       />
 
       {/* Modals & Popups */}
