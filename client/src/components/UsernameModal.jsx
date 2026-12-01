@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { User, ShieldCheck, ArrowRight, X, Dices, ShieldAlert, CheckCircle2 } from 'lucide-react';
 import TermsAndPrivacyModal from './TermsAndPrivacyModal';
 import PuzzleCaptcha from './PuzzleCaptcha';
+import { getFieldBorderClass } from '../utils/helpers';
 
 const RANDOM_ADJECTIVES = [
   'Astra', 'Cyber', 'Nova', 'Shadow', 'Ghost', 'Pixel', 'Nexus', 'Echo',
@@ -22,12 +23,18 @@ export default function UsernameModal({ isOpen, currentUsername, onSave, onClose
   const [agreedToTerms, setAgreedToTerms] = useState(!isInitial);
   const [showPolicyModal, setShowPolicyModal] = useState(null); // 'tos' | 'privacy' | null
   const [error, setError] = useState('');
+  const [fieldErrors, setFieldErrors] = useState({
+    username: false,
+    captcha: false,
+    terms: false
+  });
 
   // Reset state when modal opens
   useEffect(() => {
     if (!isOpen) return;
 
     setError('');
+    setFieldErrors({ username: false, captcha: false, terms: false });
     // If not initial, or already have session token, user is already verified
     const savedToken = sessionStorage.getItem('astra_session_token');
     if (!isInitial || savedToken) {
@@ -49,36 +56,38 @@ export default function UsernameModal({ isOpen, currentUsername, onSave, onClose
     const num = Math.floor(Math.random() * 90) + 10;
     const generated = `${adj}${noun}_${num}`;
     setUsername(generated.slice(0, 20));
+    setFieldErrors((prev) => ({ ...prev, username: false }));
     setError('');
   };
 
   const handleSubmit = (e) => {
     e.preventDefault();
     const trimmed = username.trim();
+    const hasUsernameErr = !trimmed || trimmed.length < 3 || trimmed.length > 20;
+    const hasCaptchaErr = !isVerified;
+    const hasTermsErr = !agreedToTerms;
 
-    if (!trimmed) {
-      setError('Please choose a username.');
-      return;
-    }
-    if (trimmed.length < 3) {
-      setError('Username must be at least 3 characters.');
-      return;
-    }
-    if (trimmed.length > 20) {
-      setError('Username cannot exceed 20 characters.');
-      return;
-    }
-
-    if (!isVerified) {
-      setError('Please complete the visual puzzle verification.');
-      return;
-    }
-
-    if (!agreedToTerms) {
-      setError('Please agree to the Terms of Service and Privacy Policy to proceed.');
+    if (hasUsernameErr || hasCaptchaErr || hasTermsErr) {
+      setFieldErrors({
+        username: hasUsernameErr,
+        captcha: hasCaptchaErr,
+        terms: hasTermsErr
+      });
+      if (!trimmed) {
+        setError('Please choose a username.');
+      } else if (trimmed.length < 3) {
+        setError('Username must be at least 3 characters.');
+      } else if (trimmed.length > 20) {
+        setError('Username cannot exceed 20 characters.');
+      } else if (hasCaptchaErr) {
+        setError('Please complete the visual puzzle verification.');
+      } else {
+        setError('Please agree to the Terms of Service and Privacy Policy to proceed.');
+      }
       return;
     }
 
+    setFieldErrors({ username: false, captcha: false, terms: false });
     onSave(trimmed, captchaToken, sessionToken);
   };
 
@@ -118,12 +127,12 @@ export default function UsernameModal({ isOpen, currentUsername, onSave, onClose
           )}
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form onSubmit={handleSubmit} noValidate className="space-y-4">
           {/* Username Input with Random Generator */}
           <div>
             <div className="flex items-center justify-between mb-1.5">
               <label className="text-xs font-semibold text-gray-700 dark:text-gray-300">
-                Choose username (3-20 characters):
+                Choose username (3-20 characters): <span className="text-rose-500">*</span>
               </label>
               <button
                 type="button"
@@ -139,15 +148,21 @@ export default function UsernameModal({ isOpen, currentUsername, onSave, onClose
             <div className="relative">
               <input
                 type="text"
+                aria-required="true"
+                aria-invalid={fieldErrors.username ? 'true' : 'false'}
                 autoFocus
                 value={username}
                 onChange={(e) => {
                   setUsername(e.target.value);
+                  if (fieldErrors.username) setFieldErrors((prev) => ({ ...prev, username: false }));
                   if (error) setError('');
                 }}
                 placeholder="e.g. AstraFalcon_42"
                 maxLength={20}
-                className="w-full px-4 py-2.5 sm:py-3 pr-14 bg-gray-50 dark:bg-tg-dark-panel border border-gray-300 dark:border-gray-700 rounded-2xl text-base sm:text-sm text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-tg-blue transition-all"
+                className={`w-full px-4 py-2.5 sm:py-3 pr-14 border rounded-2xl text-base sm:text-sm text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-2 transition-all ${getFieldBorderClass(
+                  fieldErrors.username,
+                  'bg-gray-50 dark:bg-tg-dark-panel border-gray-300 dark:border-gray-700 focus:ring-tg-blue'
+                )}`}
               />
               <span className={`absolute right-3 top-3 text-[11px] font-mono ${
                 username.length >= 18 ? 'text-amber-500 font-bold' : 'text-gray-400'
@@ -161,23 +176,31 @@ export default function UsernameModal({ isOpen, currentUsername, onSave, onClose
           <div className="space-y-1.5">
             <PuzzleCaptcha
               isVerified={isVerified}
+              hasError={fieldErrors.captcha}
               onVerify={(vToken, sToken) => {
                 setCaptchaToken(vToken);
                 if (sToken) setSessionToken(sToken);
                 setIsVerified(true);
+                setFieldErrors((prev) => ({ ...prev, captcha: false }));
                 setError('');
               }}
             />
           </div>
 
           {/* Mandatory Terms of Service & Privacy Policy Agreement */}
-          <div className="p-3 bg-gray-50 dark:bg-tg-dark-panel/90 rounded-2xl border border-gray-200 dark:border-gray-700/70">
+          <div
+            className={`p-3 rounded-2xl border transition-colors ${getFieldBorderClass(
+              fieldErrors.terms,
+              'bg-gray-50 dark:bg-tg-dark-panel/90 border-gray-200 dark:border-gray-700/70'
+            )}`}
+          >
             <label className="flex items-start gap-2.5 cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={agreedToTerms}
                 onChange={(e) => {
                   setAgreedToTerms(e.target.checked);
+                  if (fieldErrors.terms) setFieldErrors((prev) => ({ ...prev, terms: false }));
                   if (error) setError('');
                 }}
                 className="mt-0.5 w-4 h-4 rounded border-gray-300 dark:border-gray-600 text-tg-blue focus:ring-tg-blue accent-tg-blue cursor-pointer shrink-0"
@@ -237,11 +260,10 @@ export default function UsernameModal({ isOpen, currentUsername, onSave, onClose
             )}
             <button
               type="submit"
-              disabled={!isVerified || !agreedToTerms}
-              className={`flex-1 py-3 px-4 font-semibold rounded-2xl shadow-lg transition-all flex items-center justify-center gap-2 active:scale-98 ${
+              className={`flex-1 py-3 px-4 font-semibold rounded-2xl shadow-lg transition-all flex items-center justify-center gap-2 active:scale-98 cursor-pointer ${
                 isVerified && agreedToTerms
-                  ? 'bg-gradient-to-r from-tg-blue to-blue-600 hover:from-tg-blue-hover hover:to-blue-700 text-white shadow-tg-blue/25 cursor-pointer'
-                  : 'bg-gray-300 dark:bg-gray-700 text-gray-500 dark:text-gray-400 cursor-not-allowed opacity-60'
+                  ? 'bg-gradient-to-r from-tg-blue to-blue-600 hover:from-tg-blue-hover hover:to-blue-700 text-white shadow-tg-blue/25'
+                  : 'bg-gradient-to-r from-tg-blue/80 to-blue-600/80 hover:from-tg-blue hover:to-blue-700 text-white shadow-tg-blue/15'
               }`}
             >
               <span>{isInitial ? 'Enter Astra Chat' : 'Save'}</span>

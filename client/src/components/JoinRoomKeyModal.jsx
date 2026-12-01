@@ -1,12 +1,14 @@
 import React, { useState } from 'react';
 import { Key, X, Lock, ShieldCheck } from 'lucide-react';
 import { importKeyFromBase64, deriveKeyFromPassphrase } from '../crypto/cryptoManager';
+import { getFieldBorderClass } from '../utils/helpers';
 
 export default function JoinRoomKeyModal({ isOpen, onClose, room, onConfirmKey }) {
   const [method, setMethod] = useState(() => (room?.hasPassphrase ? 'passphrase' : 'key'));
   const [passphrase, setPassphrase] = useState('');
   const [rawKey, setRawKey] = useState('');
   const [error, setError] = useState('');
+  const [fieldErrors, setFieldErrors] = useState({ passphrase: false, rawKey: false });
   const [loading, setLoading] = useState(false);
 
   if (!isOpen || !room) return null;
@@ -14,6 +16,7 @@ export default function JoinRoomKeyModal({ isOpen, onClose, room, onConfirmKey }
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
+    setFieldErrors({ passphrase: false, rawKey: false });
     setLoading(true);
 
     try {
@@ -22,6 +25,7 @@ export default function JoinRoomKeyModal({ isOpen, onClose, room, onConfirmKey }
 
       if (method === 'passphrase') {
         if (!passphrase.trim()) {
+          setFieldErrors({ passphrase: true, rawKey: false });
           throw new Error('Please enter the room passphrase.');
         }
         keyObj = await deriveKeyFromPassphrase(passphrase.trim(), room.id);
@@ -29,6 +33,7 @@ export default function JoinRoomKeyModal({ isOpen, onClose, room, onConfirmKey }
       } else {
         const cleanKey = rawKey.trim();
         if (!cleanKey) {
+          setFieldErrors({ passphrase: false, rawKey: true });
           throw new Error('Please enter the 256-bit key or full invite link.');
         }
 
@@ -46,6 +51,10 @@ export default function JoinRoomKeyModal({ isOpen, onClose, room, onConfirmKey }
       await onConfirmKey(room.id, keyObj, base64);
       onClose();
     } catch (err) {
+      setFieldErrors({
+        passphrase: method === 'passphrase',
+        rawKey: method === 'key'
+      });
       setError(err.message || 'Invalid key or passphrase.');
     } finally {
       setLoading(false);
@@ -81,11 +90,15 @@ export default function JoinRoomKeyModal({ isOpen, onClose, room, onConfirmKey }
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form onSubmit={handleSubmit} noValidate className="space-y-4">
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
-              onClick={() => setMethod('passphrase')}
+              onClick={() => {
+                setMethod('passphrase');
+                setError('');
+                setFieldErrors({ passphrase: false, rawKey: false });
+              }}
               className={`p-2.5 rounded-xl border text-center text-xs font-medium transition-all ${
                 method === 'passphrase'
                   ? 'border-tg-blue bg-tg-blue/10 text-tg-blue'
@@ -96,7 +109,11 @@ export default function JoinRoomKeyModal({ isOpen, onClose, room, onConfirmKey }
             </button>
             <button
               type="button"
-              onClick={() => setMethod('key')}
+              onClick={() => {
+                setMethod('key');
+                setError('');
+                setFieldErrors({ passphrase: false, rawKey: false });
+              }}
               className={`p-2.5 rounded-xl border text-center text-xs font-medium transition-all ${
                 method === 'key'
                   ? 'border-tg-blue bg-tg-blue/10 text-tg-blue'
@@ -110,32 +127,48 @@ export default function JoinRoomKeyModal({ isOpen, onClose, room, onConfirmKey }
           {method === 'passphrase' ? (
             <div>
               <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1.5">
-                Room Passphrase:
+                Room Passphrase: <span className="text-rose-500">*</span>
               </label>
               <input
                 type="password"
-                required
+                aria-required="true"
+                aria-invalid={fieldErrors.passphrase ? 'true' : 'false'}
                 autoFocus
                 value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
+                onChange={(e) => {
+                  setPassphrase(e.target.value);
+                  if (fieldErrors.passphrase) setFieldErrors((prev) => ({ ...prev, passphrase: false }));
+                  if (error) setError('');
+                }}
                 placeholder="Passphrase defined by creator"
-                className="w-full px-4 py-2.5 bg-gray-50 dark:bg-tg-dark-panel border border-gray-300 dark:border-gray-700 rounded-xl text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-tg-blue text-base sm:text-sm"
+                className={`w-full px-4 py-2.5 border rounded-xl text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-2 text-base sm:text-sm transition-all ${getFieldBorderClass(
+                  fieldErrors.passphrase,
+                  'bg-gray-50 dark:bg-tg-dark-panel border-gray-300 dark:border-gray-700 focus:ring-tg-blue'
+                )}`}
               />
             </div>
           ) : (
             <div>
               <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1.5">
-                256-bit Key (or full invite link):
+                256-bit Key (or full invite link): <span className="text-rose-500">*</span>
               </label>
               <input
                 type="text"
-                required
+                aria-required="true"
+                aria-invalid={fieldErrors.rawKey ? 'true' : 'false'}
                 autoFocus
                 dir="ltr"
                 value={rawKey}
-                onChange={(e) => setRawKey(e.target.value)}
+                onChange={(e) => {
+                  setRawKey(e.target.value);
+                  if (fieldErrors.rawKey) setFieldErrors((prev) => ({ ...prev, rawKey: false }));
+                  if (error) setError('');
+                }}
                 placeholder="Base64 Key or Invite Link..."
-                className="w-full px-4 py-2.5 bg-gray-50 dark:bg-tg-dark-panel border border-gray-300 dark:border-gray-700 rounded-xl text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-tg-blue text-base sm:text-xs font-mono"
+                className={`w-full px-4 py-2.5 border rounded-xl text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-2 text-base sm:text-xs font-mono transition-all ${getFieldBorderClass(
+                  fieldErrors.rawKey,
+                  'bg-gray-50 dark:bg-tg-dark-panel border-gray-300 dark:border-gray-700 focus:ring-tg-blue'
+                )}`}
               />
             </div>
           )}

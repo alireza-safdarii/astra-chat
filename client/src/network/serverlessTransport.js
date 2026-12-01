@@ -82,7 +82,67 @@ export class ServerlessSignalingTransport {
     this.knownPublicRooms = new Map();
     this.knownOnlineUsers = new Map(); // socketId -> { socketId, username, rooms, lastSeen }
 
+    if (typeof window !== 'undefined') {
+      this._unloadHandler = () => this.cleanupBeforeUnload();
+      window.addEventListener('pagehide', this._unloadHandler);
+      window.addEventListener('beforeunload', this._unloadHandler);
+    }
+
     this.connect();
+  }
+
+  /** Publish updated public room directory metadata (locally + MQTT retained). */
+  publishPublicRoomMeta(roomId, meta, userCount) {
+    const existing = this.knownPublicRooms.get(roomId) || {};
+    const normalized = {
+      ...existing,
+      id: roomId,
+      roomId,
+      name: meta?.name || existing.name || roomId,
+      emoji: meta?.emoji || existing.emoji || '💬',
+      isPrivate: false,
+      isPublic: true,
+      hasPassphrase: meta?.hasPassphrase !== undefined ? Boolean(meta.hasPassphrase) : Boolean(existing.hasPassphrase),
+      publicKey: meta?.publicKey !== undefined ? meta.publicKey : (existing.publicKey || null),
+      userCount: Math.max(1, userCount ?? existing.userCount ?? 1),
+      createdAt: meta?.createdAt || existing.createdAt || Date.now(),
+      lastAnnounced: Date.now()
+    };
+    this.knownPublicRooms.set(roomId, normalized);
+    this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
+    this.publish(`astra/public/rooms/${roomId}`, {
+      roomId: normalized.roomId,
+      name: normalized.name,
+      emoji: normalized.emoji,
+      hasPassphrase: normalized.hasPassphrase,
+      publicKey: normalized.publicKey,
+      userCount: normalized.userCount,
+      createdAt: normalized.createdAt
+    }, true);
+  }
+
+  /** Remove public room from local Explore list and clear broker retained message. */
+  clearPublicRoomMeta(roomId) {
+    const hadRoom = this.knownPublicRooms.delete(roomId);
+    if (hadRoom) {
+      this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
+    }
+    this.publish(`astra/public/rooms/${roomId}`, { roomId, deleted: true });
+    this.publish(`astra/public/rooms/${roomId}`, '', true);
+  }
+
+  cleanupBeforeUnload() {
+    for (const [roomId, room] of this.activeRooms.entries()) {
+      this.publish(`astra/room/${roomId}/presence`, {
+        type: 'user-left',
+        socketId: this.id,
+        username: this.username
+      });
+      const isPublicRoom = !room.roomData?.isPrivate && !room.roomData?.isDirect && !roomId.startsWith('dm-');
+      if (isPublicRoom && (room.peers?.size || 0) === 0) {
+        this.clearPublicRoomMeta(roomId);
+      }
+    }
   }
 
   getBrokerUrl() {
@@ -630,7 +690,12 @@ export class ServerlessSignalingTransport {
 
     // 4. Public Rooms Channel (supports retained per-room topics & legacy single topic)
     if (topic === 'astra/public/rooms' || topic.startsWith('astra/public/rooms/')) {
-      if (!data || typeof data !== 'object' || data.deleted) {
+      const isEmptyOrDeleted =
+        !data ||
+        typeof data !== 'object' ||
+        data.deleted ||
+        (typeof data.userCount === 'number' && data.userCount <= 0);
+      if (isEmptyOrDeleted) {
         const deletedRoomId = data?.roomId || topic.replace('astra/public/rooms/', '');
         if (deletedRoomId && this.knownPublicRooms.has(deletedRoomId)) {
           this.knownPublicRooms.delete(deletedRoomId);
@@ -644,13 +709,14 @@ export class ServerlessSignalingTransport {
         this.knownPublicRooms.set(data.roomId, {
           ...existing,
           id: data.roomId,
+          roomId: data.roomId,
           name: data.name || existing.name || data.roomId,
           emoji: data.emoji || existing.emoji || '💬',
           isPrivate: false,
           isPublic: true,
           hasPassphrase: data.hasPassphrase !== undefined ? Boolean(data.hasPassphrase) : Boolean(existing.hasPassphrase),
           publicKey: data.publicKey !== undefined ? data.publicKey : (existing.publicKey || null),
-          userCount: data.userCount || existing.userCount || 1,
+          userCount: data.userCount !== undefined ? data.userCount : (existing.userCount ?? 1),
           createdAt: data.createdAt || existing.createdAt || Date.now(),
           lastAnnounced: Date.now()
         });
@@ -711,15 +777,7 @@ export class ServerlessSignalingTransport {
 
         // Announce public room periodically (retained so newcomers see it immediately)
         if (!room.roomData.isPrivate) {
-          this.publish(`astra/public/rooms/${roomId}`, {
-            roomId,
-            name: room.roomData.name,
-            emoji: room.roomData.emoji || '💬',
-            hasPassphrase: Boolean(room.roomData.hasPassphrase),
-            publicKey: room.roomData.publicKey || null,
-            userCount: room.peers.size + 1,
-            createdAt: room.roomData.createdAt
-          }, true);
+          this.publishPublicRoomMeta(roomId, room.roomData, room.peers.size + 1);
         }
 
         // Garbage collect silent peers (no ping for 35s)
@@ -749,6 +807,18 @@ export class ServerlessSignalingTransport {
             }
           }
         }
+      }
+
+      // Garbage collect stale un-renewed public rooms (> 35s without heartbeat announcement)
+      let publicListPruned = false;
+      for (const [pubRoomId, pubMeta] of this.knownPublicRooms.entries()) {
+        if (!this.activeRooms.has(pubRoomId) && now - (pubMeta.lastAnnounced || 0) > 35000) {
+          this.knownPublicRooms.delete(pubRoomId);
+          publicListPruned = true;
+        }
+      }
+      if (publicListPruned) {
+        this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
       }
     }, 10000);
   }
@@ -839,29 +909,7 @@ export class ServerlessSignalingTransport {
       });
 
       if (isPublic) {
-        const publicMeta = {
-          id: roomId,
-          name: room.name,
-          emoji: room.emoji,
-          isPrivate: false,
-          isPublic: true,
-          hasPassphrase: room.hasPassphrase,
-          publicKey: room.publicKey,
-          userCount: 1,
-          createdAt: room.createdAt,
-          lastAnnounced: Date.now()
-        };
-        this.knownPublicRooms.set(roomId, publicMeta);
-        this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
-        this.publish(`astra/public/rooms/${roomId}`, {
-          roomId,
-          name: room.name,
-          emoji: room.emoji,
-          hasPassphrase: room.hasPassphrase,
-          publicKey: room.publicKey,
-          userCount: 1,
-          createdAt: room.createdAt
-        }, true);
+        this.publishPublicRoomMeta(roomId, room, 1);
       }
 
       this.announceOnlinePresence();
@@ -923,6 +971,10 @@ export class ServerlessSignalingTransport {
         }))
       ];
 
+      if (!room.isPrivate && !room.isDirect && !roomId.startsWith('dm-')) {
+        this.publishPublicRoomMeta(roomId, room, userList.length);
+      }
+
       return {
         success: true,
         room: {
@@ -966,37 +1018,19 @@ export class ServerlessSignalingTransport {
       this.unsubscribe(`astra/room/${roomId}/#`);
       this.activeRooms.delete(roomId);
 
-      // Keep public rooms listed in Explore with accurate remaining user count so users can leave and re-join anytime
+      const peerCount = roomEntry?.peers?.size || 0;
+      const roomDeleted = peerCount === 0;
+
       if (isPublicRoom) {
-        const peerCount = roomEntry?.peers?.size || 0;
-        const publicMeta = {
-          id: roomId,
-          roomId,
-          name: roomData?.name || existingMeta?.name || roomId,
-          emoji: roomData?.emoji || existingMeta?.emoji || '💬',
-          isPrivate: false,
-          isPublic: true,
-          hasPassphrase: Boolean(roomData?.hasPassphrase ?? existingMeta?.hasPassphrase),
-          publicKey: roomData?.publicKey || existingMeta?.publicKey || null,
-          userCount: peerCount,
-          createdAt: roomData?.createdAt || existingMeta?.createdAt || Date.now(),
-          lastAnnounced: Date.now()
-        };
-        this.knownPublicRooms.set(roomId, publicMeta);
-        this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
-        this.publish(`astra/public/rooms/${roomId}`, {
-          roomId: publicMeta.roomId,
-          name: publicMeta.name,
-          emoji: publicMeta.emoji,
-          hasPassphrase: publicMeta.hasPassphrase,
-          publicKey: publicMeta.publicKey,
-          userCount: publicMeta.userCount,
-          createdAt: publicMeta.createdAt
-        }, true);
+        if (roomDeleted) {
+          this.clearPublicRoomMeta(roomId);
+        } else {
+          this.publishPublicRoomMeta(roomId, roomData || existingMeta, peerCount);
+        }
       }
 
       this.announceOnlinePresence();
-      return { success: true };
+      return { success: true, roomDeleted };
     }
 
     if (event === 'send-message') {
@@ -1095,9 +1129,7 @@ export class ServerlessSignalingTransport {
       const { roomId } = data;
       this.publish(`astra/room/${roomId}/deleted`, { roomId });
       if (this.knownPublicRooms.has(roomId)) {
-        this.knownPublicRooms.delete(roomId);
-        this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
-        this.publish(`astra/public/rooms/${roomId}`, '', true); // Clear retained topic
+        this.clearPublicRoomMeta(roomId);
       }
       this.activeRooms.delete(roomId);
       return { success: true };
@@ -1295,6 +1327,12 @@ export class ServerlessSignalingTransport {
   }
 
   disconnect() {
+    this.cleanupBeforeUnload();
+    if (typeof window !== 'undefined' && this._unloadHandler) {
+      window.removeEventListener('pagehide', this._unloadHandler);
+      window.removeEventListener('beforeunload', this._unloadHandler);
+      this._unloadHandler = null;
+    }
     this.manuallyDisconnected = true;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

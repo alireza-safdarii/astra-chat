@@ -13,6 +13,7 @@ import {
   Smile
 } from 'lucide-react';
 import { generateRoomKey, exportKeyToBase64 } from '../crypto/cryptoManager';
+import { getFieldBorderClass } from '../utils/helpers';
 
 const GROUP_EMOJIS = [
   '🚀', '💬', '🛡️', '⚡', '🌐', '🔒', '🪐', '🔮',
@@ -42,6 +43,7 @@ export default function CreateRoomModal({ isOpen, onClose, onCreateRoom }) {
   const [showEmojiRow, setShowEmojiRow] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [fieldErrors, setFieldErrors] = useState({ roomName: false, passphrase: false });
 
   if (!isOpen) return null;
 
@@ -49,6 +51,7 @@ export default function CreateRoomModal({ isOpen, onClose, onCreateRoom }) {
     const adj = RANDOM_ADJECTIVES[Math.floor(Math.random() * RANDOM_ADJECTIVES.length)];
     const noun = RANDOM_NOUNS[Math.floor(Math.random() * RANDOM_NOUNS.length)];
     setRoomName(`${adj} ${noun}`);
+    setFieldErrors((prev) => ({ ...prev, roomName: false }));
     setError('');
   };
 
@@ -60,17 +63,25 @@ export default function CreateRoomModal({ isOpen, onClose, onCreateRoom }) {
   const handleSubmit = async (e) => {
     e.preventDefault();
     const trimmed = roomName.trim();
-    if (!trimmed) {
-      setError('Please enter a room name.');
-      return;
-    }
-    if (cryptoMode === 'passphrase' && passphrase.trim().length < 4) {
-      setError('Passphrase must be at least 4 characters.');
+    const hasRoomNameErr = !trimmed;
+    const hasPassphraseErr = cryptoMode === 'passphrase' && passphrase.trim().length < 4;
+
+    if (hasRoomNameErr || hasPassphraseErr) {
+      setFieldErrors({ roomName: hasRoomNameErr, passphrase: hasPassphraseErr });
+      if (hasPassphraseErr) {
+        setShowAdvanced(true);
+      }
+      setError(
+        hasRoomNameErr
+          ? 'Please enter a room name.'
+          : 'Passphrase must be at least 4 characters.'
+      );
       return;
     }
 
     setLoading(true);
     setError('');
+    setFieldErrors({ roomName: false, passphrase: false });
 
     try {
       let keyObj;
@@ -97,6 +108,7 @@ export default function CreateRoomModal({ isOpen, onClose, onCreateRoom }) {
       // Reset
       setRoomName('');
       setPassphrase('');
+      setFieldErrors({ roomName: false, passphrase: false });
       setShowAdvanced(false);
       onClose();
     } catch (err) {
@@ -144,12 +156,12 @@ export default function CreateRoomModal({ isOpen, onClose, onCreateRoom }) {
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form onSubmit={handleSubmit} noValidate className="space-y-4">
           {/* Room Name with Emoji Icon and Random Button */}
           <div>
             <div className="flex items-center justify-between mb-1.5">
               <label className="text-xs font-semibold text-gray-700 dark:text-gray-300">
-                Group Icon & Name:
+                Group Icon & Name: <span className="text-rose-500">*</span>
               </label>
               <button
                 type="button"
@@ -177,16 +189,21 @@ export default function CreateRoomModal({ isOpen, onClose, onCreateRoom }) {
               <div className="flex-1 relative">
                 <input
                   type="text"
-                  required
+                  aria-required="true"
+                  aria-invalid={fieldErrors.roomName ? 'true' : 'false'}
                   autoFocus
                   value={roomName}
                   onChange={(e) => {
                     setRoomName(e.target.value);
+                    if (fieldErrors.roomName) setFieldErrors((prev) => ({ ...prev, roomName: false }));
                     if (error) setError('');
                   }}
                   placeholder="e.g. CyberSecurity Discussions"
                   maxLength={50}
-                  className="w-full px-4 py-3 bg-gray-50 dark:bg-tg-dark-panel border border-gray-300 dark:border-gray-700 rounded-2xl text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-tg-blue text-base sm:text-sm"
+                  className={`w-full px-4 py-3 border rounded-2xl text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-2 text-base sm:text-sm transition-all ${getFieldBorderClass(
+                    fieldErrors.roomName,
+                    'bg-gray-50 dark:bg-tg-dark-panel border-gray-300 dark:border-gray-700 focus:ring-tg-blue'
+                  )}`}
                 />
               </div>
             </div>
@@ -294,7 +311,10 @@ export default function CreateRoomModal({ isOpen, onClose, onCreateRoom }) {
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
-                      onClick={() => setCryptoMode('random')}
+                      onClick={() => {
+                        setCryptoMode('random');
+                        setFieldErrors((prev) => ({ ...prev, passphrase: false }));
+                      }}
                       className={`p-2.5 rounded-xl border text-left text-xs transition-all ${
                         cryptoMode === 'random'
                           ? 'border-tg-blue bg-tg-blue/15 text-tg-blue font-bold'
@@ -323,15 +343,23 @@ export default function CreateRoomModal({ isOpen, onClose, onCreateRoom }) {
                 {cryptoMode === 'passphrase' && (
                   <div className="animate-fade-in">
                     <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1">
-                      Room Passphrase:
+                      Room Passphrase: <span className="text-rose-500">*</span>
                     </label>
                     <input
                       type="password"
-                      required
+                      aria-required="true"
+                      aria-invalid={fieldErrors.passphrase ? 'true' : 'false'}
                       value={passphrase}
-                      onChange={(e) => setPassphrase(e.target.value)}
+                      onChange={(e) => {
+                        setPassphrase(e.target.value);
+                        if (fieldErrors.passphrase) setFieldErrors((prev) => ({ ...prev, passphrase: false }));
+                        if (error) setError('');
+                      }}
                       placeholder="At least 4 characters"
-                      className="w-full px-3 py-2 bg-white dark:bg-tg-dark-sidebar border border-gray-300 dark:border-gray-700 rounded-xl text-xs text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-tg-blue"
+                      className={`w-full px-3 py-2 border rounded-xl text-xs text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-2 transition-all ${getFieldBorderClass(
+                        fieldErrors.passphrase,
+                        'bg-white dark:bg-tg-dark-sidebar border-gray-300 dark:border-gray-700 focus:ring-tg-blue'
+                      )}`}
                     />
                     <p className="text-[10px] text-gray-400 mt-1">
                       Passphrase is used strictly client-side to generate AES-256 keys and is never sent to the server.

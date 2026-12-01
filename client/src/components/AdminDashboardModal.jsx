@@ -33,7 +33,7 @@ import {
   Globe
 } from 'lucide-react';
 import CryptoJS from 'crypto-js';
-import { formatTime } from '../utils/helpers';
+import { formatTime, getFieldBorderClass } from '../utils/helpers';
 
 const DEFAULT_SERVERLESS_HASH = CryptoJS.SHA256('Astra123!@#').toString();
 
@@ -256,6 +256,11 @@ export default function AdminDashboardModal({
   const [passChangeLoading, setPassChangeLoading] = useState(false);
   const [passChangeSuccess, setPassChangeSuccess] = useState('');
   const [passChangeError, setPassChangeError] = useState('');
+  const [passFieldErrors, setPassFieldErrors] = useState({
+    currentPass: false,
+    newPass: false,
+    confirmPass: false
+  });
   const [showNewPass, setShowNewPass] = useState(false);
 
   const loadServerlessDashboard = (keyToUse) => {
@@ -382,7 +387,10 @@ export default function AdminDashboardModal({
 
   const handleLogin = async (e) => {
     e.preventDefault();
-    if (!adminKey.trim()) return;
+    if (!adminKey.trim()) {
+      setAuthError('Please enter your admin master password.');
+      return;
+    }
 
     setLoading(true);
     setAuthError('');
@@ -472,25 +480,34 @@ export default function AdminDashboardModal({
     setPassChangeError('');
     setPassChangeSuccess('');
 
-    if (!currentPass) {
-      setPassChangeError('Please enter your current master password.');
-      return;
-    }
-    if (newPass.length < 6) {
-      setPassChangeError('New password must be at least 6 characters long.');
-      return;
-    }
-    if (newPass !== confirmPass) {
-      setPassChangeError('New password and confirmation do not match.');
+    const hasCurrErr = !currentPass;
+    const hasNewErr = newPass.length < 6;
+    const hasConfirmErr = !confirmPass || newPass !== confirmPass;
+
+    if (hasCurrErr || hasNewErr || hasConfirmErr) {
+      setPassFieldErrors({
+        currentPass: hasCurrErr,
+        newPass: hasNewErr,
+        confirmPass: hasConfirmErr
+      });
+      if (hasCurrErr) {
+        setPassChangeError('Please enter your current master password.');
+      } else if (hasNewErr) {
+        setPassChangeError('New password must be at least 6 characters long.');
+      } else {
+        setPassChangeError('New password and confirmation do not match.');
+      }
       return;
     }
 
+    setPassFieldErrors({ currentPass: false, newPass: false, confirmPass: false });
     setPassChangeLoading(true);
     try {
       if (isServerlessHost() || data?.isServerlessMode) {
         const storedHash = getServerlessStoredHash();
         const currHash = CryptoJS.SHA256(currentPass.trim()).toString();
         if (currHash !== storedHash) {
+          setPassFieldErrors((prev) => ({ ...prev, currentPass: true }));
           setPassChangeError('Current master password is incorrect.');
           return;
         }
@@ -525,6 +542,7 @@ export default function AdminDashboardModal({
         setNewPass('');
         setConfirmPass('');
       } else {
+        setPassFieldErrors((prev) => ({ ...prev, currentPass: true }));
         setPassChangeError(json.message || 'Failed to update master password.');
       }
     } catch (e) {
@@ -867,18 +885,26 @@ export default function AdminDashboardModal({
             )}
 
             {/* Input field is ALWAYS enabled (never locked or disabled) */}
-            <form onSubmit={handleLogin} className="space-y-3">
+            <form onSubmit={handleLogin} noValidate className="space-y-3">
               <input
                 type="password"
+                aria-required="true"
+                aria-invalid={authError ? 'true' : 'false'}
                 placeholder="Enter admin master password..."
                 value={adminKey}
                 disabled={loading}
-                onChange={(e) => setAdminKey(e.target.value)}
-                className="w-full px-3 py-2 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl text-xs text-gray-800 dark:text-gray-100 focus:outline-none focus:border-tg-blue"
+                onChange={(e) => {
+                  setAdminKey(e.target.value);
+                  if (authError) setAuthError('');
+                }}
+                className={`w-full px-3 py-2 border rounded-xl text-xs text-gray-800 dark:text-gray-100 focus:outline-none focus:ring-2 transition-all ${getFieldBorderClass(
+                  Boolean(authError),
+                  'bg-gray-50 dark:bg-gray-800 border-gray-200 dark:border-gray-700 focus:border-tg-blue focus:ring-tg-blue/25'
+                )}`}
               />
               <button
                 type="submit"
-                disabled={loading || !adminKey.trim()}
+                disabled={loading}
                 className="w-full py-2 bg-tg-blue hover:bg-blue-600 disabled:opacity-50 text-white text-xs font-bold rounded-xl transition-all shadow-md active:scale-95"
               >
                 {loading ? 'Authenticating...' : 'Unlock Portal'}
@@ -1578,31 +1604,49 @@ export default function AdminDashboardModal({
                     </div>
                   )}
 
-                  <form onSubmit={handleChangePassword} className="space-y-3 max-w-md">
+                  <form onSubmit={handleChangePassword} noValidate className="space-y-3 max-w-md">
                     <div>
                       <label className="block text-[11px] font-bold text-gray-700 dark:text-gray-300 mb-1">
-                        Current Password
+                        Current Password <span className="text-rose-500">*</span>
                       </label>
                       <input
                         type="password"
+                        aria-required="true"
+                        aria-invalid={passFieldErrors.currentPass ? 'true' : 'false'}
                         placeholder="Current master password..."
                         value={currentPass}
-                        onChange={(e) => setCurrentPass(e.target.value)}
-                        className="w-full px-3 py-2 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-xl text-xs text-gray-800 dark:text-gray-100 focus:outline-none focus:border-tg-blue"
+                        onChange={(e) => {
+                          setCurrentPass(e.target.value);
+                          if (passFieldErrors.currentPass) setPassFieldErrors((prev) => ({ ...prev, currentPass: false }));
+                          if (passChangeError) setPassChangeError('');
+                        }}
+                        className={`w-full px-3 py-2 border rounded-xl text-xs text-gray-800 dark:text-gray-100 focus:outline-none focus:ring-2 transition-all ${getFieldBorderClass(
+                          passFieldErrors.currentPass,
+                          'bg-white dark:bg-gray-900 border-gray-200 dark:border-gray-700 focus:border-tg-blue focus:ring-tg-blue/25'
+                        )}`}
                       />
                     </div>
 
                     <div>
                       <label className="block text-[11px] font-bold text-gray-700 dark:text-gray-300 mb-1">
-                        New Password (minimum 6 characters)
+                        New Password (minimum 6 characters) <span className="text-rose-500">*</span>
                       </label>
                       <div className="relative">
                         <input
                           type={showNewPass ? 'text' : 'password'}
+                          aria-required="true"
+                          aria-invalid={passFieldErrors.newPass ? 'true' : 'false'}
                           placeholder="New secure password..."
                           value={newPass}
-                          onChange={(e) => setNewPass(e.target.value)}
-                          className="w-full px-3 py-2 pr-9 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-xl text-xs text-gray-800 dark:text-gray-100 focus:outline-none focus:border-tg-blue"
+                          onChange={(e) => {
+                            setNewPass(e.target.value);
+                            if (passFieldErrors.newPass) setPassFieldErrors((prev) => ({ ...prev, newPass: false }));
+                            if (passChangeError) setPassChangeError('');
+                          }}
+                          className={`w-full px-3 py-2 pr-9 border rounded-xl text-xs text-gray-800 dark:text-gray-100 focus:outline-none focus:ring-2 transition-all ${getFieldBorderClass(
+                            passFieldErrors.newPass,
+                            'bg-white dark:bg-gray-900 border-gray-200 dark:border-gray-700 focus:border-tg-blue focus:ring-tg-blue/25'
+                          )}`}
                         />
                         <button
                           type="button"
@@ -1616,20 +1660,29 @@ export default function AdminDashboardModal({
 
                     <div>
                       <label className="block text-[11px] font-bold text-gray-700 dark:text-gray-300 mb-1">
-                        Confirm New Password
+                        Confirm New Password <span className="text-rose-500">*</span>
                       </label>
                       <input
                         type="password"
+                        aria-required="true"
+                        aria-invalid={passFieldErrors.confirmPass ? 'true' : 'false'}
                         placeholder="Confirm new password..."
                         value={confirmPass}
-                        onChange={(e) => setConfirmPass(e.target.value)}
-                        className="w-full px-3 py-2 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-xl text-xs text-gray-800 dark:text-gray-100 focus:outline-none focus:border-tg-blue"
+                        onChange={(e) => {
+                          setConfirmPass(e.target.value);
+                          if (passFieldErrors.confirmPass) setPassFieldErrors((prev) => ({ ...prev, confirmPass: false }));
+                          if (passChangeError) setPassChangeError('');
+                        }}
+                        className={`w-full px-3 py-2 border rounded-xl text-xs text-gray-800 dark:text-gray-100 focus:outline-none focus:ring-2 transition-all ${getFieldBorderClass(
+                          passFieldErrors.confirmPass,
+                          'bg-white dark:bg-gray-900 border-gray-200 dark:border-gray-700 focus:border-tg-blue focus:ring-tg-blue/25'
+                        )}`}
                       />
                     </div>
 
                     <button
                       type="submit"
-                      disabled={passChangeLoading || !currentPass || !newPass || !confirmPass}
+                      disabled={passChangeLoading}
                       className="px-4 py-2 bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white text-xs font-bold rounded-xl transition-all shadow-md active:scale-95 flex items-center gap-1.5"
                     >
                       {passChangeLoading ? (

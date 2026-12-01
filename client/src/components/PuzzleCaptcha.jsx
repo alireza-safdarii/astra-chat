@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Shield, RotateCw, CheckCircle2, AlertCircle, ChevronRight, Loader2 } from 'lucide-react';
 import { createClientPuzzleChallenge, verifyClientPuzzleSolution } from '../utils/puzzleEngine';
+import { getFieldBorderClass } from '../utils/helpers';
 
-export default function PuzzleCaptcha({ isVerified, onVerify }) {
+export default function PuzzleCaptcha({ isVerified, onVerify, hasError = false }) {
   const [challenge, setChallenge] = useState(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -244,8 +245,15 @@ export default function PuzzleCaptcha({ isVerified, onVerify }) {
   const pieceDomWidth = pieceBoxSize * scale;
   const pieceDomHeight = pieceBoxSize * scale;
 
+  const puzzleBoxHasError = status === 'error' || (hasError && !isVerified);
+
   return (
-    <div className="w-full bg-gray-50 dark:bg-tg-dark-panel/95 rounded-2xl border border-gray-200 dark:border-gray-700/80 p-3 sm:p-3.5 space-y-3 select-none">
+    <div
+      className={`w-full rounded-2xl border p-3 sm:p-3.5 space-y-3 select-none transition-colors ${getFieldBorderClass(
+        puzzleBoxHasError,
+        'bg-gray-50 dark:bg-tg-dark-panel/95 border-gray-200 dark:border-gray-700/80'
+      )}`}
+    >
       {/* Header */}
       <div className="flex items-center justify-between text-xs pb-1 border-b border-gray-200/60 dark:border-gray-700/40">
         <div className="flex items-center gap-1.5 font-bold text-gray-800 dark:text-gray-200">

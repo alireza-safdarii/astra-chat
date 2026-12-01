@@ -335,25 +335,10 @@ class RoomManager {
 
     let newAdmin = null;
 
-    // If room is now empty:
-    // - Always wipe message history & call state immediately (Zero-DB privacy)
-    // - For Public rooms, preserve the room directory entry so users can re-join anytime
-    // - For Private/Direct rooms, destroy permanently when empty
+    // If room is now empty, wipe all messages & call state and delete the room permanently
     if (room.users.size === 0) {
       room.messages = [];
       room.activeCall = null;
-      if (room.isPublic && !room.isDirect) {
-        room.creatorSocketId = null;
-        return {
-          success: true,
-          roomDeleted: false,
-          isEmptyPublicRoom: true,
-          roomId,
-          leavingUser,
-          remainingUsers: [],
-          callUpdate
-        };
-      }
       this.rooms.delete(roomId);
       return {
         success: true,

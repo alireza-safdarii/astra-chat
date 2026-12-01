@@ -211,3 +211,13 @@ export async function copyToClipboard(text) {
     return false;
   }
 }
+
+export const FIELD_ERROR_BOX_CLASS =
+  'border-rose-500 dark:border-rose-500 ring-2 ring-rose-500/25 focus:ring-rose-500 focus:border-rose-500 bg-rose-50/40 dark:bg-rose-950/20';
+
+/**
+ * Return red error box border/ring classes when a required field fails validation.
+ */
+export function getFieldBorderClass(hasError, defaultClass) {
+  return hasError ? FIELD_ERROR_BOX_CLASS : defaultClass;
+}

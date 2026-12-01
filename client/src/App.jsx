@@ -783,11 +783,19 @@ export default function App() {
       const currentRooms = Object.keys(joinedRoomsRef.current);
       for (const rId of currentRooms) {
         try {
+          const rData = joinedRoomsRef.current[rId];
           await emitWithAck('join-room', {
             roomId: rId,
             username: currentU,
             inviteToken: null,
-            isRejoin: true
+            isRejoin: true,
+            name: rData?.info?.name,
+            emoji: rData?.info?.emoji,
+            isPublic: rData?.info?.isPublic,
+            isDirect: rData?.info?.isDirect || rData?.isDirect,
+            targetUser: rData?.info?.targetUser,
+            hasPassphrase: rData?.info?.hasPassphrase,
+            publicKey: rData?.base64Key || rData?.info?.publicKey
           });
         } catch (e) {
           console.warn('Rejoin failed for room:', rId, e);
@@ -1529,28 +1537,34 @@ export default function App() {
 
       if (leavingRoomData?.info?.isPublic && !leavingRoomData?.info?.isDirect) {
         const remainingCount = Math.max(0, (leavingRoomData.users?.length || 1) - 1);
-        const preservedMeta = {
-          id: roomId,
-          roomId,
-          name: leavingRoomData.info.name,
-          emoji: leavingRoomData.info.emoji || '💬',
-          isPublic: true,
-          isPrivate: false,
-          hasPassphrase: Boolean(leavingRoomData.info.hasPassphrase),
-          publicKey: leavingRoomData.base64Key || leavingRoomData.info.publicKey || null,
-          userCount: remainingCount,
-          activeCall: null
-        };
-        setPublicRooms((prev) => {
-          const list = Array.isArray(prev) ? prev : [];
-          const idx = list.findIndex((r) => (r.roomId || r.id) === roomId);
-          if (idx >= 0) {
-            const updated = [...list];
-            updated[idx] = { ...updated[idx], ...preservedMeta };
-            return updated;
-          }
-          return [preservedMeta, ...list];
-        });
+        if (remainingCount === 0) {
+          setPublicRooms((prev) =>
+            (Array.isArray(prev) ? prev : []).filter((r) => (r.roomId || r.id) !== roomId)
+          );
+        } else {
+          const preservedMeta = {
+            id: roomId,
+            roomId,
+            name: leavingRoomData.info.name,
+            emoji: leavingRoomData.info.emoji || '💬',
+            isPublic: true,
+            isPrivate: false,
+            hasPassphrase: Boolean(leavingRoomData.info.hasPassphrase),
+            publicKey: leavingRoomData.base64Key || leavingRoomData.info.publicKey || null,
+            userCount: remainingCount,
+            activeCall: null
+          };
+          setPublicRooms((prev) => {
+            const list = Array.isArray(prev) ? prev : [];
+            const idx = list.findIndex((r) => (r.roomId || r.id) === roomId);
+            if (idx >= 0) {
+              const updated = [...list];
+              updated[idx] = { ...updated[idx], ...preservedMeta };
+              return updated;
+            }
+            return [preservedMeta, ...list];
+          });
+        }
       }
 
       setJoinedRooms((prev) => {
@@ -1595,7 +1609,7 @@ export default function App() {
         delete copy[roomId];
         return copy;
       });
-      setPublicRooms((prev) => prev.filter((r) => r.id !== roomId));
+      setPublicRooms((prev) => prev.filter((r) => (r.id || r.roomId) !== roomId));
       if (activeRoomId === roomId) {
         setActiveRoomId(null);
       }
