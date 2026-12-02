@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node server/src/server.js",
     "install:all": "npm ci --prefix client && npm ci --prefix server",
-    "build": "node -e \"const fs=require('fs'),cp=require('child_process');if(fs.existsSync('client/node_modules/vite/package.json')===false||process.env.CF_PAGES==='1')cp.execSync(fs.existsSync('client/package-lock.json')?'npm ci --prefix client':'npm install --prefix client',{stdio:'inherit'})\" && npm run build --prefix client",
+    "build": "node -e \"const fs=require('fs'),cp=require('child_process');if(!fs.existsSync('client/node_modules/vite/package.json')||process.env.CF_PAGES==='1'||process.env.WORKERS_CI==='1'||process.env.CI==='true')cp.execSync(fs.existsSync('client/package-lock.json')?'npm ci --prefix client':'npm install --prefix client',{stdio:'inherit'})\" && npm run build --prefix client",
     "test": "node test/test-e2ee.js",
     "dev:server": "npm run dev --prefix server",
     "dev:client": "npm run dev --prefix client"
