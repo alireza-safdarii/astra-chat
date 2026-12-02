@@ -331,11 +331,19 @@ app.get('/api/admin/dashboard', (req, res) => {
   const mem = process.memoryUsage();
   const usersList = [];
   for (const session of roomManager.userSessions.values()) {
+    // Only report registered active users or active room participants
+    if (!session.hasSetUsername && (!session.rooms || session.rooms.size === 0)) {
+      continue;
+    }
+    const roomIds = session.rooms ? Array.from(session.rooms).filter((rId) => roomManager.rooms.has(rId)) : [];
+    const roomLabels = roomIds.map((rId) => roomManager.rooms.get(rId)?.name || rId);
     usersList.push({
       socketId: session.socketId,
       username: session.username,
-      roomCount: session.rooms ? session.rooms.size : 0,
-      rooms: session.rooms ? Array.from(session.rooms) : []
+      roomCount: roomLabels.length,
+      rooms: roomLabels,
+      roomIds,
+      lastSeen: session.lastActivityAt || session.createdAt || Date.now()
     });
   }
 
@@ -372,7 +380,7 @@ app.get('/api/admin/dashboard', (req, res) => {
       }
     },
     metrics: {
-      totalConnectedUsers: roomManager.userSessions.size,
+      totalConnectedUsers: usersList.length,
       totalActiveRooms: roomManager.rooms.size,
       totalReportedErrors: adminErrorLogs.length,
       unhandledCount: adminErrorLogs.filter((e) => e.type === 'unhandled').length,
@@ -538,6 +546,36 @@ const broadcastPublicRooms = () => {
   io.emit('public-rooms-updated', roomManager.getPublicRooms());
 };
 
+// Broadcast room and call cleanup notifications when a user session ends or expires
+const notifyRoomsAfterSessionCleanup = (affectedRooms = [], targetSocket = null) => {
+  for (const leaveRes of affectedRooms) {
+    const roomChannel = `room:${leaveRes.roomId}`;
+    if (targetSocket) {
+      targetSocket.leave(roomChannel);
+    }
+    if (!leaveRes.roomDeleted) {
+      io.to(roomChannel).emit('user-left', {
+        roomId: leaveRes.roomId,
+        leavingUser: leaveRes.leavingUser,
+        newAdmin: leaveRes.newAdmin,
+        remainingUsers: leaveRes.remainingUsers
+      });
+    }
+    if (leaveRes.callUpdate && leaveRes.callUpdate.success) {
+      if (leaveRes.callUpdate.callEnded) {
+        io.to(roomChannel).emit('call-ended', { roomId: leaveRes.roomId });
+      } else {
+        io.to(roomChannel).emit('user-left-call', {
+          roomId: leaveRes.roomId,
+          leftUser: leaveRes.callUpdate.leftUser,
+          remainingParticipants: leaveRes.callUpdate.remainingParticipants
+        });
+      }
+    }
+  }
+  broadcastPublicRooms();
+};
+
 io.on('connection', (socket) => {
   // Initialize session
   roomManager.registerUserSession(socket.id);
@@ -570,6 +608,27 @@ io.on('connection', (socket) => {
     const result = roomManager.setUsername(socket.id, username);
     if (typeof callback === 'function') {
       callback(result);
+    }
+  });
+
+  // Activity Heartbeat Ping (keeps 30-min server session alive only while user is active)
+  socket.on('activity-ping', (callback) => {
+    roomManager.touchSession(socket.id);
+    if (typeof callback === 'function') {
+      callback({ success: true });
+    }
+  });
+
+  // Explicit Logout / 30-min Inactivity Session Wipe
+  socket.on('logout-session', (_data, callback) => {
+    const sess = roomManager.getUserSession(socket.id);
+    if (sess) {
+      sess.isCaptchaVerified = false;
+    }
+    const logoutRes = roomManager.logoutSession(socket.id);
+    notifyRoomsAfterSessionCleanup(logoutRes.affectedRooms || [], socket);
+    if (typeof callback === 'function') {
+      callback({ success: true });
     }
   });
 
@@ -1296,6 +1355,25 @@ io.on('connection', (socket) => {
     broadcastPublicRooms();
   });
 });
+
+// Periodically prune connected server sessions inactive for >= 30 minutes
+const idlePruneInterval = setInterval(() => {
+  const expiredList = roomManager.pruneIdleSessions();
+  if (expiredList.length === 0) return;
+
+  for (const entry of expiredList) {
+    const targetSocket = io.sockets.sockets.get(entry.socketId);
+    if (targetSocket) {
+      targetSocket.emit('session-expired', {
+        reason: 'inactivity_timeout',
+        message: 'Session wiped due to 30 minutes of inactivity.'
+      });
+    }
+    notifyRoomsAfterSessionCleanup(entry.affectedRooms || [], targetSocket);
+  }
+}, 30000);
+if (idlePruneInterval.unref) idlePruneInterval.unref();
+server.on('close', () => clearInterval(idlePruneInterval));
 
 // Secret Admin SPA Route & Client-Side Navigation Fallback
 app.get(['/astravistababy', '/admin'], (req, res) => {

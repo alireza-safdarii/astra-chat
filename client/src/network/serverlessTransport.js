@@ -208,7 +208,8 @@ export class ServerlessSignalingTransport {
       hasPassphrase: normalized.hasPassphrase,
       publicKey: normalized.publicKey,
       userCount: normalized.userCount,
-      createdAt: normalized.createdAt
+      createdAt: normalized.createdAt,
+      lastSeen: Date.now()
     }, true);
   }
 
@@ -220,6 +221,16 @@ export class ServerlessSignalingTransport {
     }
     this.publish(`astra/public/rooms/${roomId}`, { roomId, deleted: true });
     this.publish(`astra/public/rooms/${roomId}`, '', true);
+  }
+
+  /** Clear this client's global presence locally and delete broker retained topic. */
+  clearOnlinePresence() {
+    this.knownOnlineUsers.delete(this.id);
+    if (typeof window !== 'undefined') {
+      window._astraKnownUsers = Array.from(this.knownOnlineUsers.values());
+    }
+    this.publish(`astra/users/online/${this.id}`, { offline: true, socketId: this.id });
+    this.publish(`astra/users/online/${this.id}`, '', true);
   }
 
   cleanupBeforeUnload() {
@@ -234,6 +245,7 @@ export class ServerlessSignalingTransport {
         this.clearPublicRoomMeta(roomId);
       }
     }
+    this.clearOnlinePresence();
   }
 
   getBrokerUrl() {
@@ -305,17 +317,21 @@ export class ServerlessSignalingTransport {
     const enc = new TextEncoder();
     const protocolName = enc.encode('MQTT');
     const clientIdBytes = enc.encode(this.id);
+    const willTopicBytes = enc.encode(`astra/users/online/${this.id}`);
 
     const varHeader = [
       0x00, protocolName.length, ...protocolName,
       0x04, // MQTT 3.1.1
-      0x02, // Clean session = true
-      0x00, 0x3C // Keep-alive 60 seconds
+      0x26, // Clean session (0x02) + Will Flag (0x04) + Will QoS 0 + Will Retain (0x20)
+      0x00, 0x1E // Keep-alive 30 seconds
     ];
 
     const payload = [
       (clientIdBytes.length >> 8) & 0xFF, clientIdBytes.length & 0xFF,
-      ...clientIdBytes
+      ...clientIdBytes,
+      (willTopicBytes.length >> 8) & 0xFF, willTopicBytes.length & 0xFF,
+      ...willTopicBytes,
+      0x00, 0x00 // 0-byte Will payload clears retained user presence on ungraceful disconnect
     ];
 
     const remaining = [...varHeader, ...payload];
@@ -747,14 +763,30 @@ export class ServerlessSignalingTransport {
     // 3. Global Online Users Presence Channel
     if (topic.startsWith('astra/users/online/')) {
       const peerSid = topic.replace('astra/users/online/', '');
-      if (!data || typeof data !== 'object' || data.offline) {
+      const now = Date.now();
+      const remoteTs = Number(data?.lastSeen || 0);
+      const isInvalidOrStale =
+        !data ||
+        typeof data !== 'object' ||
+        data.offline ||
+        !data.socketId ||
+        !data.username ||
+        data.username === 'Anonymous' ||
+        (data.socketId !== this.id && (!remoteTs || now - remoteTs > 90000));
+
+      if (isInvalidOrStale) {
         this.knownOnlineUsers.delete(peerSid);
-      } else if (data.socketId && data.username) {
+        if (data?.socketId) this.knownOnlineUsers.delete(data.socketId);
+      } else {
+        const existing = this.knownOnlineUsers.get(data.socketId);
+        // Only refresh local lastSeen if this peer genuinely published a newer timestamp (not a stale retained replay)
+        const isFreshHeartbeat = !existing || existing.remoteLastSeen !== remoteTs;
         this.knownOnlineUsers.set(data.socketId, {
           socketId: data.socketId,
           username: data.username,
           rooms: Array.isArray(data.rooms) ? data.rooms : [],
-          lastSeen: Date.now()
+          remoteLastSeen: remoteTs || now,
+          lastSeen: isFreshHeartbeat ? now : existing.lastSeen
         });
       }
       if (typeof window !== 'undefined') {
@@ -765,11 +797,14 @@ export class ServerlessSignalingTransport {
 
     // 4. Public Rooms Channel (supports retained per-room topics & legacy single topic)
     if (topic === 'astra/public/rooms' || topic.startsWith('astra/public/rooms/')) {
+      const now = Date.now();
+      const roomTs = Number(data?.lastSeen || 0);
       const isEmptyOrDeleted =
         !data ||
         typeof data !== 'object' ||
         data.deleted ||
-        (typeof data.userCount === 'number' && data.userCount <= 0);
+        (typeof data.userCount === 'number' && data.userCount <= 0) ||
+        (roomTs > 0 && now - roomTs > 90000);
       if (isEmptyOrDeleted) {
         const deletedRoomId = data?.roomId || topic.replace('astra/public/rooms/', '');
         if (deletedRoomId && this.knownPublicRooms.has(deletedRoomId)) {
@@ -802,11 +837,13 @@ export class ServerlessSignalingTransport {
 
   announceOnlinePresence() {
     if (!this.connected || !this.username || this.username === 'Anonymous') return;
+    const now = Date.now();
     const payload = {
       socketId: this.id,
       username: this.username,
       rooms: Array.from(this.activeRooms.keys()),
-      lastSeen: Date.now()
+      remoteLastSeen: now,
+      lastSeen: now
     };
     this.knownOnlineUsers.set(this.id, payload);
     if (typeof window !== 'undefined') {
@@ -818,12 +855,12 @@ export class ServerlessSignalingTransport {
   startTimers() {
     this.cleanupTimers();
 
-    // 1. MQTT PINGREQ every 30 seconds
+    // 1. MQTT PINGREQ every 15 seconds (matches 30s Keep-Alive)
     this.pingInterval = setInterval(() => {
       if (this.connected) {
         this.sendRaw(new Uint8Array([0xC0, 0x00]));
       }
-    }, 30000);
+    }, 15000);
 
     // 2. Room Presence Heartbeat & Peer Garbage Collector every 10 seconds
     this.heartbeatInterval = setInterval(() => {
@@ -832,9 +869,9 @@ export class ServerlessSignalingTransport {
       // Announce online user presence globally
       this.announceOnlinePresence();
 
-      // Garbage collect offline users (> 60s without heartbeat)
+      // Garbage collect offline/idle users (> 45s without fresh heartbeat)
       for (const [sid, u] of this.knownOnlineUsers.entries()) {
-        if (sid !== this.id && now - (u.lastSeen || 0) > 60000) {
+        if (sid !== this.id && (now - (u.lastSeen || 0) > 45000 || now - (u.remoteLastSeen || u.lastSeen || 0) > 120000)) {
           this.knownOnlineUsers.delete(sid);
         }
       }
@@ -948,9 +985,33 @@ export class ServerlessSignalingTransport {
 
   async handleEmit(event, data = {}) {
     if (event === 'set-username') {
-      this.username = data.username || this.username;
-      this.announceOnlinePresence();
+      const nextName = (data.username || '').trim();
+      if (!nextName || nextName === 'Anonymous') {
+        this.username = 'Anonymous';
+        this.clearOnlinePresence();
+      } else {
+        this.username = nextName;
+        this.announceOnlinePresence();
+      }
       return { success: true, username: this.username };
+    }
+
+    if (event === 'logout-session') {
+      if (this.currentCallRoomId) {
+        await this.handleEmit('leave-call', { roomId: this.currentCallRoomId });
+      }
+      for (const rId of Array.from(this.activeRooms.keys())) {
+        await this.handleEmit('leave-room', { roomId: rId });
+      }
+      this.username = 'Anonymous';
+      this.outboundMsgTimestamps = [];
+      this.clearOnlinePresence();
+      return { success: true };
+    }
+
+    if (event === 'activity-ping') {
+      this.announceOnlinePresence();
+      return { success: true };
     }
 
     if (event === 'create-room') {
@@ -1436,8 +1497,14 @@ export class ServerlessSignalingTransport {
       this.reconnectTimer = null;
     }
     this.cleanupTimers();
+    this.knownOnlineUsers.clear();
+    if (typeof window !== 'undefined') {
+      window._astraKnownUsers = [];
+    }
     if (this.ws) {
       try {
+        // Send MQTT DISCONNECT (0xE0 0x00) after clearing presence cleanly
+        this.sendRaw(new Uint8Array([0xE0, 0x00]));
         this.ws.onclose = null;
         this.ws.onerror = null;
         this.ws.close();

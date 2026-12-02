@@ -28,18 +28,85 @@ class RoomManager {
    */
   registerUserSession(socketId, username) {
     let session = this.userSessions.get(socketId);
+    const now = Date.now();
     if (!session) {
       session = {
         socketId,
         username: username || 'Anonymous User',
+        hasSetUsername: Boolean(username && username !== 'Anonymous User'),
         rooms: new Set(),
-        rateLimiter: { timestamps: [] }
+        rateLimiter: { timestamps: [] },
+        createdAt: now,
+        lastActivityAt: now
       };
       this.userSessions.set(socketId, session);
-    } else if (username) {
-      session.username = username;
+    } else {
+      if (username) {
+        session.username = username;
+        if (username !== 'Anonymous User') {
+          session.hasSetUsername = true;
+        }
+      }
+      session.lastActivityAt = now;
     }
     return session;
+  }
+
+  /**
+   * Refresh user session activity timestamp
+   */
+  touchSession(socketId) {
+    const session = this.userSessions.get(socketId);
+    if (session) {
+      session.lastActivityAt = Date.now();
+    }
+    return session;
+  }
+
+  /**
+   * Explicitly terminate a user session (e.g., 30-min inactivity expiration or logout)
+   */
+  logoutSession(socketId) {
+    const session = this.userSessions.get(socketId);
+    if (!session) {
+      return { success: true, affectedRooms: [] };
+    }
+
+    const roomIds = Array.from(session.rooms || []);
+    const affectedRooms = [];
+    for (const roomId of roomIds) {
+      const leaveRes = this.leaveRoom({ roomId, socketId, isExplicit: true });
+      if (leaveRes && !leaveRes.notInRoom) {
+        affectedRooms.push(leaveRes);
+      }
+    }
+
+    this.userSessions.delete(socketId);
+    return {
+      success: true,
+      username: session.username,
+      affectedRooms
+    };
+  }
+
+  /**
+   * Prune idle sessions exceeding inactivity timeout (default 30 minutes)
+   */
+  pruneIdleSessions(timeoutMs = LIMITS.INACTIVITY_TIMEOUT_MS) {
+    const now = Date.now();
+    const expired = [];
+    for (const [socketId, session] of this.userSessions.entries()) {
+      const lastActive = session.lastActivityAt || session.createdAt || now;
+      if (now - lastActive >= timeoutMs) {
+        const logoutRes = this.logoutSession(socketId);
+        expired.push({
+          socketId,
+          username: logoutRes.username,
+          affectedRooms: logoutRes.affectedRooms
+        });
+      }
+    }
+    return expired;
   }
 
   /**
@@ -62,6 +129,8 @@ class RoomManager {
     }
     const session = this.registerUserSession(socketId, trimmed);
     session.username = trimmed;
+    session.hasSetUsername = true;
+    session.lastActivityAt = Date.now();
     return { success: true, username: trimmed };
   }
 
@@ -674,10 +743,11 @@ class RoomManager {
       }
     }
 
-    // Rate Limiting check
+    // Rate Limiting check + activity refresh
     const session = this.userSessions.get(socketId);
     const now = Date.now();
     if (session) {
+      session.lastActivityAt = now;
       const windowStart = now - RATE_LIMIT.WINDOW_MS;
       session.rateLimiter.timestamps = session.rateLimiter.timestamps.filter(t => t > windowStart);
       if (session.rateLimiter.timestamps.length >= RATE_LIMIT.MAX_MESSAGES) {

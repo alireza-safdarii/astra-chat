@@ -85,6 +85,29 @@ function getRouteFlags() {
   return { hash, isAdminRoute, isInviteRoute, isExplicitChat };
 }
 
+const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+
+function purgeExpiredSessionAtBoot() {
+  try {
+    const lastActiveRaw =
+      localStorage.getItem('telecrypt_last_active') ||
+      sessionStorage.getItem('telecrypt_last_active');
+    if (lastActiveRaw && Date.now() - Number(lastActiveRaw) >= SESSION_IDLE_TIMEOUT_MS) {
+      localStorage.removeItem('telecrypt_username');
+      localStorage.removeItem('telecrypt_joined_rooms');
+      localStorage.removeItem('telecrypt_active_room_id');
+      localStorage.removeItem('telecrypt_last_active');
+      sessionStorage.removeItem('telecrypt_username');
+      sessionStorage.removeItem('telecrypt_ephemeral_rooms');
+      sessionStorage.removeItem('telecrypt_active_room_id');
+      sessionStorage.removeItem('telecrypt_last_active');
+      sessionStorage.removeItem('astra_session_token');
+    }
+  } catch (e) {}
+}
+
+purgeExpiredSessionAtBoot();
+
 function shouldOpenChatForLocation() {
   const { isAdminRoute, isInviteRoute, isExplicitChat } = getRouteFlags();
   return isAdminRoute || isInviteRoute || isExplicitChat;

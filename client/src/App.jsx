@@ -68,7 +68,6 @@ const saveSessionToStorage = (rooms, activeId, user) => {
       sessionStorage.removeItem('telecrypt_active_room_id');
       localStorage.removeItem('telecrypt_active_room_id');
     }
-    localStorage.setItem('telecrypt_last_active', String(Date.now()));
   } catch (e) {
     console.warn('Failed to save ephemeral session state:', e);
   }
@@ -87,9 +86,11 @@ const loadSessionFromStorage = () => {
       const idle = Date.now() - Number(lastActiveStr);
       if (idle >= INACTIVITY_TIMEOUT_MS) {
         localStorage.removeItem('telecrypt_username');
+        localStorage.removeItem('telecrypt_active_room_id');
         localStorage.removeItem('telecrypt_last_active');
+        localStorage.setItem('telecrypt_session_cleared', String(Date.now()));
         sessionStorage.clear();
-        return { username: '', rooms: {}, activeId: null, expired: true };
+        return { username: '', rooms: {}, activeId: null, lastActive: Date.now(), expired: true };
       }
     }
 
@@ -110,9 +111,15 @@ const loadSessionFromStorage = () => {
         };
       }
     }
-    return { username: user, rooms, activeId, expired: false };
+    return {
+      username: user,
+      rooms,
+      activeId,
+      lastActive: lastActiveStr ? Number(lastActiveStr) : Date.now(),
+      expired: false
+    };
   } catch (e) {
-    return { username: '', rooms: {}, activeId: null, expired: false };
+    return { username: '', rooms: {}, activeId: null, lastActive: Date.now(), expired: false };
   }
 };
 
@@ -352,7 +359,10 @@ export default function App() {
   }, [joinedRooms, activeRoomId, username]);
 
   // Inactivity tracking (30 minutes timeout with 5-minute countdown alert)
-  const lastActivityRef = useRef(Date.now());
+  const lastActivityRef = useRef(initialSessionRef.current?.lastActive || Date.now());
+  const lastActivityWriteRef = useRef(0);
+  const lastActivityPingRef = useRef(0);
+  const isWipingRef = useRef(false);
   const [countdownSeconds, setCountdownSeconds] = useState(null);
   const inactivityNotifSentRef = useRef(false);
 
@@ -424,41 +434,83 @@ export default function App() {
     });
   }, [addToast]);
 
-  const resetActivity = useCallback(() => {
-    lastActivityRef.current = Date.now();
-    localStorage.setItem('telecrypt_last_active', String(Date.now()));
-    setCountdownSeconds(null);
-    inactivityNotifSentRef.current = false;
-  }, []);
-
   const handleInactivityWipe = useCallback(() => {
-    // Leave all rooms on server
-    const currentRooms = Object.keys(joinedRoomsRef.current);
-    for (const rId of currentRooms) {
-      emitWithAck('leave-room', { roomId: rId }).catch(() => {});
+    if (isWipingRef.current) return;
+    isWipingRef.current = true;
+
+    try {
+      if (isInCall) {
+        leaveCall();
+        setShowCallModal(false);
+        setIsCallModalMinimized(false);
+      }
+
+      // Terminate server / MQTT session & clear global online presence
+      emitWithAck('logout-session', { reason: 'inactivity_timeout' }).catch(() => {
+        const currentRooms = Object.keys(joinedRoomsRef.current);
+        for (const rId of currentRooms) {
+          emitWithAck('leave-room', { roomId: rId }).catch(() => {});
+        }
+      });
+
+      // Clear crypto keys and rate limiter state
+      clearAllRoomKeys();
+      recentMsgTimestampsRef.current = [];
+      setSpamCooldownUntil(0);
+
+      // Clear local storage and broadcast to all browser tabs
+      localStorage.removeItem('telecrypt_username');
+      localStorage.removeItem('telecrypt_joined_rooms');
+      localStorage.removeItem('telecrypt_active_room_id');
+      localStorage.removeItem('telecrypt_last_active');
+      localStorage.setItem('telecrypt_session_cleared', String(Date.now()));
+      sessionStorage.clear();
+
+      // Reset React state
+      setJoinedRooms({});
+      setActiveRoomId(null);
+      setUsername('');
+      setShowUsernameModal(true);
+      setCountdownSeconds(null);
+      inactivityNotifSentRef.current = false;
+
+      addToast('Session wiped due to 30 minutes of inactivity.', 'info');
+    } finally {
+      setTimeout(() => {
+        isWipingRef.current = false;
+      }, 500);
+    }
+  }, [emitWithAck, addToast, isInCall, leaveCall]);
+
+  const handleInactivityWipeRef = useRef(handleInactivityWipe);
+  useEffect(() => {
+    handleInactivityWipeRef.current = handleInactivityWipe;
+  }, [handleInactivityWipe]);
+
+  const resetActivity = useCallback(() => {
+    const now = Date.now();
+    const hasActiveSession = Boolean(usernameRef.current || Object.keys(joinedRoomsRef.current).length > 0);
+    const storedLast = Number(localStorage.getItem('telecrypt_last_active') || lastActivityRef.current || now);
+
+    // Crucial: if session already exceeded 30 minutes while backgrounded/closed, wipe immediately on wakeup instead of resetting!
+    if (hasActiveSession && storedLast > 0 && now - storedLast >= INACTIVITY_TIMEOUT_MS) {
+      handleInactivityWipeRef.current?.();
+      return;
     }
 
-    // Clear crypto keys
-    clearAllRoomKeys();
-
-    // Clear local storage and broadcast to all browser tabs
-    localStorage.removeItem('telecrypt_username');
-    localStorage.removeItem('telecrypt_joined_rooms');
-    localStorage.removeItem('telecrypt_active_room_id');
-    localStorage.removeItem('telecrypt_last_active');
-    localStorage.setItem('telecrypt_session_cleared', String(Date.now()));
-    sessionStorage.clear();
-
-    // Reset React state
-    setJoinedRooms({});
-    setActiveRoomId(null);
-    setUsername('');
-    setShowUsernameModal(true);
+    lastActivityRef.current = now;
+    if (hasActiveSession && now - lastActivityWriteRef.current > 2000) {
+      lastActivityWriteRef.current = now;
+      localStorage.setItem('telecrypt_last_active', String(now));
+      sessionStorage.setItem('telecrypt_last_active', String(now));
+    }
+    if (hasActiveSession && now - lastActivityPingRef.current > 30000) {
+      lastActivityPingRef.current = now;
+      emitWithAck('activity-ping', {}).catch(() => {});
+    }
     setCountdownSeconds(null);
     inactivityNotifSentRef.current = false;
-
-    addToast('Session wiped due to 30 minutes of inactivity.', 'info');
-  }, [emitWithAck, addToast]);
+  }, [emitWithAck]);
 
   // Synchronize state across all open browser tabs
   useEffect(() => {
@@ -503,27 +555,21 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const handleUserInteraction = () => resetActivity();
-
-    const events = ['mousedown', 'mousemove', 'keydown', 'scroll', 'touchstart', 'click'];
-    for (const ev of events) {
-      window.addEventListener(ev, handleUserInteraction, { passive: true });
-    }
-
-    const interval = setInterval(() => {
-      // Only check if user is logged in or has active rooms
+    const checkExpiration = () => {
       if (!usernameRef.current && Object.keys(joinedRoomsRef.current).length === 0) {
         setCountdownSeconds(null);
         return;
       }
 
-      const idleMs = Date.now() - lastActivityRef.current;
+      const storedLast = Number(localStorage.getItem('telecrypt_last_active') || lastActivityRef.current || 0);
+      const effectiveLast = storedLast > 0 ? Math.max(storedLast, lastActivityRef.current) : lastActivityRef.current;
+      const idleMs = Date.now() - effectiveLast;
       const remainingMs = INACTIVITY_TIMEOUT_MS - idleMs;
       const remainingSecs = Math.max(0, Math.floor(remainingMs / 1000));
 
       if (remainingSecs <= 0) {
         setCountdownSeconds(null);
-        handleInactivityWipe();
+        handleInactivityWipeRef.current?.();
       } else if (remainingSecs <= WARNING_THRESHOLD_SECONDS) {
         // Last 5 minutes: show countdown warning banner & send browser notification!
         setCountdownSeconds(remainingSecs);
@@ -545,15 +591,34 @@ export default function App() {
         setCountdownSeconds(null);
         inactivityNotifSentRef.current = false;
       }
-    }, 1000);
+    };
+
+    const handleUserInteraction = () => resetActivity();
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        checkExpiration();
+      }
+    };
+
+    const events = ['mousedown', 'mousemove', 'keydown', 'scroll', 'touchstart', 'click'];
+    for (const ev of events) {
+      window.addEventListener(ev, handleUserInteraction, { passive: true });
+    }
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    checkExpiration();
+    const interval = setInterval(checkExpiration, 1000);
 
     return () => {
       for (const ev of events) {
         window.removeEventListener(ev, handleUserInteraction);
       }
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       clearInterval(interval);
     };
-  }, [resetActivity, handleInactivityWipe]);
+  }, [resetActivity]);
 
   // Helper to decrypt message payload (handles both string and JSON with replyTo)
   const decryptPayload = async (key, iv, ciphertext) => {
@@ -581,6 +646,12 @@ export default function App() {
 
   // Handle Username save
   const handleSaveUsername = async (newUsername, verificationToken, sessionToken) => {
+    const now = Date.now();
+    lastActivityRef.current = now;
+    lastActivityWriteRef.current = now;
+    localStorage.setItem('telecrypt_last_active', String(now));
+    sessionStorage.setItem('telecrypt_last_active', String(now));
+
     setUsername(newUsername);
     localStorage.setItem('telecrypt_username', newUsername);
     sessionStorage.setItem('telecrypt_username', newUsername);
@@ -1370,6 +1441,10 @@ export default function App() {
       }
     };
 
+    const onSessionExpired = () => {
+      handleInactivityWipeRef.current?.();
+    };
+
     if (socket.connected) {
       onConnect();
     } else {
@@ -1392,6 +1467,7 @@ export default function App() {
     socket.on('user-joined-call', onUserJoinedCall);
     socket.on('user-left-call', onUserLeftCall);
     socket.on('file-transfer-offer', onIncomingFileOffer);
+    socket.on('session-expired', onSessionExpired);
 
     return () => {
       socket.off('connect', onConnect);
@@ -1410,6 +1486,7 @@ export default function App() {
       socket.off('user-joined-call', onUserJoinedCall);
       socket.off('user-left-call', onUserLeftCall);
       socket.off('file-transfer-offer', onIncomingFileOffer);
+      socket.off('session-expired', onSessionExpired);
     };
   }, [socket]);
 

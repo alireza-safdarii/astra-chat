@@ -33,7 +33,7 @@ import {
   Globe
 } from 'lucide-react';
 import CryptoJS from 'crypto-js';
-import { formatTime, getFieldBorderClass } from '../utils/helpers';
+import { formatTime, getFieldBorderClass, copyToClipboard } from '../utils/helpers';
 
 const DEFAULT_SERVERLESS_HASH = CryptoJS.SHA256('Astra123!@#').toString();
 
@@ -96,58 +96,13 @@ const buildServerlessDashboardData = ({
   currentUsername = '',
   currentSocketId = ''
 } = {}) => {
+  const now = Date.now();
   const logs = getClientTelemetry();
   const mem = typeof performance !== 'undefined' && performance.memory ? performance.memory : null;
   const heapUsedMB = mem ? Math.round(mem.usedJSHeapSize / 1024 / 1024) : 18;
   const heapTotalMB = mem ? Math.round(mem.totalJSHeapSize / 1024 / 1024) : 32;
 
-  // Aggregate online users from global MQTT presence + joined rooms + current user
-  const usersMap = new Map();
-  const globalUsers = (typeof window !== 'undefined' && Array.isArray(window._astraKnownUsers)) ? window._astraKnownUsers : [];
-  for (const u of globalUsers) {
-    if (u && u.socketId) {
-      usersMap.set(u.socketId, {
-        socketId: u.socketId,
-        username: u.username || 'Anonymous',
-        roomCount: Array.isArray(u.rooms) ? u.rooms.length : 0,
-        rooms: Array.isArray(u.rooms) ? u.rooms : []
-      });
-    }
-  }
-  if (currentUsername) {
-    const mySid = currentSocketId || 'local_edge_peer';
-    const myRoomNames = Object.values(joinedRooms).map((r) => r?.info?.name || r?.info?.id).filter(Boolean);
-    usersMap.set(mySid, {
-      socketId: mySid,
-      username: currentUsername,
-      roomCount: myRoomNames.length,
-      rooms: myRoomNames
-    });
-  }
-  for (const r of Object.values(joinedRooms)) {
-    const rName = r?.info?.name || r?.info?.id;
-    for (const u of (r?.users || [])) {
-      const sid = u.socketId || u.username;
-      if (!sid) continue;
-      if (usersMap.has(sid)) {
-        const existing = usersMap.get(sid);
-        if (rName && !existing.rooms.includes(rName)) {
-          existing.rooms.push(rName);
-          existing.roomCount = existing.rooms.length;
-        }
-      } else {
-        usersMap.set(sid, {
-          socketId: sid,
-          username: u.username || 'User',
-          roomCount: rName ? 1 : 0,
-          rooms: rName ? [rName] : []
-        });
-      }
-    }
-  }
-  const usersList = Array.from(usersMap.values());
-
-  // Aggregate active rooms from joinedRooms + discovered publicRooms
+  // Aggregate active rooms first so user reports resolve room names accurately
   const roomsMap = new Map();
   for (const [rId, r] of Object.entries(joinedRooms)) {
     const info = r?.info || {};
@@ -159,26 +114,84 @@ const buildServerlessDashboardData = ({
       isDirect: Boolean(info.isDirect) || rId.startsWith('dm-'),
       userCount: (r?.users || []).length || 1,
       messageCount: (r?.messages || []).length,
-      createdAt: info.createdAt || Date.now(),
+      createdAt: info.createdAt || now,
       hasActiveCall: Boolean(info.activeCall)
     });
   }
   for (const pr of (publicRooms || [])) {
-    if (pr && pr.id && !roomsMap.has(pr.id)) {
-      roomsMap.set(pr.id, {
-        id: pr.id,
-        name: pr.name || pr.id,
+    const rId = pr?.id || pr?.roomId;
+    if (pr && rId && !roomsMap.has(rId)) {
+      roomsMap.set(rId, {
+        id: rId,
+        name: pr.name || rId,
         emoji: pr.emoji || '💬',
         isPublic: true,
         isDirect: false,
-        userCount: pr.userCount || 1,
+        userCount: pr.userCount ?? 1,
         messageCount: 0,
-        createdAt: pr.createdAt || Date.now(),
-        hasActiveCall: false
+        createdAt: pr.createdAt || now,
+        hasActiveCall: Boolean(pr.hasActiveCall || pr.activeCall)
       });
     }
   }
   const roomsList = Array.from(roomsMap.values());
+
+  const formatRoomLabels = (roomIds) =>
+    (Array.isArray(roomIds) ? roomIds : [])
+      .filter(Boolean)
+      .map((rId) => roomsMap.get(rId)?.name || rId);
+
+  // Aggregate strictly live online users (evict any stale/unregistered records > 60s old)
+  const usersMap = new Map();
+  const globalUsers = (typeof window !== 'undefined' && Array.isArray(window._astraKnownUsers)) ? window._astraKnownUsers : [];
+  for (const u of globalUsers) {
+    const isFresh = u && u.lastSeen && now - Number(u.lastSeen) <= 60000;
+    if (u && u.socketId && u.username && u.username !== 'Anonymous' && isFresh) {
+      const roomLabels = formatRoomLabels(u.rooms);
+      usersMap.set(u.socketId, {
+        socketId: u.socketId,
+        username: u.username,
+        roomCount: roomLabels.length,
+        rooms: roomLabels,
+        lastSeen: Number(u.lastSeen)
+      });
+    }
+  }
+  if (currentUsername) {
+    const mySid = currentSocketId || 'local_edge_peer';
+    const myRoomNames = Object.values(joinedRooms).map((r) => r?.info?.name || r?.info?.id).filter(Boolean);
+    usersMap.set(mySid, {
+      socketId: mySid,
+      username: currentUsername,
+      roomCount: myRoomNames.length,
+      rooms: myRoomNames,
+      lastSeen: now
+    });
+  }
+  for (const r of Object.values(joinedRooms)) {
+    const rName = r?.info?.name || r?.info?.id;
+    for (const u of (r?.users || [])) {
+      const sid = u.socketId || u.username;
+      if (!sid || !u.username || u.username === 'Anonymous') continue;
+      if (usersMap.has(sid)) {
+        const existing = usersMap.get(sid);
+        if (rName && !existing.rooms.includes(rName)) {
+          existing.rooms.push(rName);
+          existing.roomCount = existing.rooms.length;
+        }
+        existing.lastSeen = Math.max(existing.lastSeen || 0, now);
+      } else {
+        usersMap.set(sid, {
+          socketId: sid,
+          username: u.username,
+          roomCount: rName ? 1 : 0,
+          rooms: rName ? [rName] : [],
+          lastSeen: now
+        });
+      }
+    }
+  }
+  const usersList = Array.from(usersMap.values()).sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0));
 
   return {
     success: true,
@@ -276,9 +289,9 @@ export default function AdminDashboardModal({
     return false;
   };
 
-  const fetchDashboardData = async (keyToUse = adminKey) => {
+  const fetchDashboardData = async (keyToUse = adminKey, { silent = false } = {}) => {
     if (!keyToUse) return;
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
       if (isServerlessHost() || keyToUse === 'serverless_edge_authenticated') {
         if (!loadServerlessDashboard(keyToUse)) {
@@ -319,7 +332,7 @@ export default function AdminDashboardModal({
         setAuthError('Invalid admin master password.');
       }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -334,6 +347,19 @@ export default function AdminDashboardModal({
       setData(buildServerlessDashboardData({ joinedRooms, publicRooms, currentUsername, currentSocketId }));
     }
   }, [isOpen, isAuthenticated, joinedRooms, publicRooms, currentUsername, currentSocketId]);
+
+  // Live auto-refresh every 3s while portal is open so expired sessions & room changes update immediately
+  useEffect(() => {
+    if (!isOpen || !isAuthenticated || isTrollPage) return;
+    const timer = setInterval(() => {
+      if (isServerless || isServerlessHost() || data?.isServerlessMode) {
+        setData(buildServerlessDashboardData({ joinedRooms, publicRooms, currentUsername, currentSocketId }));
+      } else {
+        fetchDashboardData(adminKey, { silent: true });
+      }
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [isOpen, isAuthenticated, isTrollPage, isServerless, data?.isServerlessMode, adminKey, joinedRooms, publicRooms, currentUsername, currentSocketId]);
 
   if (!isOpen) return null;
 
@@ -621,14 +647,16 @@ export default function AdminDashboardModal({
     return new Date(ts).toLocaleDateString();
   };
 
-  const copyReproductionScript = (text) => {
+  const copyReproductionScript = async (text) => {
     if (!text) return;
-    navigator.clipboard.writeText(text);
-    setCopiedRepro(true);
-    setTimeout(() => setCopiedRepro(false), 2000);
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      setCopiedRepro(true);
+      setTimeout(() => setCopiedRepro(false), 2000);
+    }
   };
 
-  const handleCopySingleLog = (e, log) => {
+  const handleCopySingleLog = async (e, log) => {
     if (e && e.stopPropagation) e.stopPropagation();
     if (!log) return;
     const cleanLog = {
@@ -653,15 +681,16 @@ export default function AdminDashboardModal({
       rawEncryptedEnvelope: log.rawEncryptedEnvelope || log.rawEncrypted || log.encrypted || null,
       stack: log.stack || undefined
     };
-    navigator.clipboard.writeText(JSON.stringify(cleanLog, null, 2)).then(() => {
+    const ok = await copyToClipboard(JSON.stringify(cleanLog, null, 2));
+    if (ok) {
       setCopiedLogId(log.id);
       setTimeout(() => setCopiedLogId(null), 2000);
-    }).catch(() => {
+    } else {
       alert('Clipboard access denied.');
-    });
+    }
   };
 
-  const handleCopyAllLogs = (tabType = 'threats') => {
+  const handleCopyAllLogs = async (tabType = 'threats') => {
     const list = tabType === 'threats' ? filteredThreats : (tabType === 'bugs' ? filteredBugs : allLogs);
     if (!list || list.length === 0) {
       alert('No telemetry records available to copy.');
@@ -694,12 +723,13 @@ export default function AdminDashboardModal({
       records: cleanList
     };
 
-    navigator.clipboard.writeText(JSON.stringify(exportBundle, null, 2)).then(() => {
+    const ok = await copyToClipboard(JSON.stringify(exportBundle, null, 2));
+    if (ok) {
       setCopiedAll(true);
       setTimeout(() => setCopiedAll(false), 2500);
-    }).catch(() => {
+    } else {
       alert('Clipboard access denied.');
-    });
+    }
   };
 
   // Filter threats for Threat Radar tab
@@ -934,7 +964,7 @@ export default function AdminDashboardModal({
                   }`}
                 >
                   <Crosshair className="w-3.5 h-3.5" />
-                  <span>Threat Radar ({data?.metrics?.criticalSecurityCount || 0})</span>
+                  <span>Threat Radar ({allLogs.length})</span>
                 </button>
 
                 {/* 2. Runtime Sentry Exceptions */}
@@ -947,7 +977,7 @@ export default function AdminDashboardModal({
                   }`}
                 >
                   <Bug className="w-3.5 h-3.5" />
-                  <span>Exceptions ({data?.metrics?.unhandledCount || 0})</span>
+                  <span>Exceptions ({data?.metrics?.totalReportedErrors ?? allLogs.length})</span>
                 </button>
 
                 {/* 3. Connected Users */}
@@ -1429,17 +1459,20 @@ export default function AdminDashboardModal({
                 ) : (
                   (data?.users || []).map((u, i) => (
                     <div
-                      key={i}
-                      className="p-3 bg-gray-50 dark:bg-gray-800/60 rounded-2xl border border-gray-200 dark:border-gray-800 flex items-center justify-between"
+                      key={u.socketId || i}
+                      className="p-3 bg-gray-50 dark:bg-gray-800/60 rounded-2xl border border-gray-200 dark:border-gray-800 flex items-center justify-between gap-3"
                     >
-                      <div>
-                        <div className="font-bold text-xs text-gray-800 dark:text-gray-100 flex items-center gap-1.5">
-                          <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                      <div className="min-w-0">
+                        <div className="font-bold text-xs text-gray-800 dark:text-gray-100 flex items-center gap-1.5 flex-wrap">
+                          <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
                           <span>@{u.username}</span>
                           <span className="text-[10px] text-gray-400 font-mono">({u.socketId})</span>
                         </div>
-                        <div className="text-[10px] text-gray-400 mt-1">
-                          In {u.roomCount} room(s): {u.rooms?.join(', ') || 'Lobby'}
+                        <div className="text-[10px] text-gray-400 mt-1 flex items-center gap-3 flex-wrap">
+                          <span>In {u.roomCount} room(s): {u.rooms?.join(', ') || 'Lobby'}</span>
+                          {u.lastSeen && (
+                            <span>Last active: <strong className="text-gray-600 dark:text-gray-300">{formatRelativeTime(u.lastSeen)}</strong></span>
+                          )}
                         </div>
                       </div>
                     </div>
