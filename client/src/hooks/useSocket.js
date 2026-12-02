@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { io } from 'socket.io-client';
 import { ServerlessSignalingTransport } from '../network/serverlessTransport';
+import { isStaticEdgeHost } from '../utils/helpers';
 
 export function useSocket() {
   const socketRef = useRef(null);
@@ -9,14 +10,7 @@ export function useSocket() {
   const [isServerless, setIsServerless] = useState(false);
 
   useEffect(() => {
-    const isGitHubPages =
-      typeof window !== 'undefined' &&
-      (window.location.hostname.endsWith('github.io') ||
-        window.location.hostname.includes('github') ||
-        window.location.protocol === 'file:');
-
-    const forcedMode = typeof localStorage !== 'undefined' ? localStorage.getItem('astra_signaling_mode') : null;
-    const preferServerless = forcedMode === 'serverless' || (isGitHubPages && forcedMode !== 'socketio');
+    const preferServerless = isStaticEdgeHost();
 
     let client = null;
     let fallbackTimer = null;

@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client';
 import App from './App.jsx';
 import LandingPage from './components/LandingPage.jsx';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
+import { isStaticEdgeHost } from './utils/helpers.js';
 import './index.css';
 
 const reportEdgeError = (payload) => {
@@ -27,7 +28,7 @@ const reportEdgeError = (payload) => {
   } catch (e) {}
 
   try {
-    if (!window.location.hostname.endsWith('github.io')) {
+    if (!isStaticEdgeHost()) {
       fetch('/api/admin/log-error', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

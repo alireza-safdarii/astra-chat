@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertOctagon, RefreshCw, ShieldAlert } from 'lucide-react';
+import { isStaticEdgeHost } from '../utils/helpers';
 
 export default class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -46,8 +47,7 @@ export default class ErrorBoundary extends React.Component {
 
     // Report unhandled React error to server if available
     try {
-      const isGithub = typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
-      if (!isGithub) {
+      if (!isStaticEdgeHost()) {
         fetch('/api/admin/log-error', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

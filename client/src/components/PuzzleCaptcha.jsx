@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Shield, RotateCw, CheckCircle2, AlertCircle, ChevronRight, Loader2 } from 'lucide-react';
 import { createClientPuzzleChallenge, verifyClientPuzzleSolution } from '../utils/puzzleEngine';
-import { getFieldBorderClass } from '../utils/helpers';
+import { getFieldBorderClass, isStaticEdgeHost, isJsonResponse } from '../utils/helpers';
 
 export default function PuzzleCaptcha({ isVerified, onVerify, hasError = false }) {
   const [challenge, setChallenge] = useState(null);
@@ -28,13 +28,7 @@ export default function PuzzleCaptcha({ isVerified, onVerify, hasError = false }
       setStatus('idle');
       trailRef.current = [];
 
-      const isServerless =
-        typeof window !== 'undefined' &&
-        (window.location.hostname.endsWith('github.io') ||
-          window.location.hostname.includes('github') ||
-          window.location.protocol === 'file:');
-
-      if (isServerless) {
+      if (isStaticEdgeHost()) {
         const clientChallenge = createClientPuzzleChallenge();
         setChallenge(clientChallenge);
         return;
@@ -42,7 +36,7 @@ export default function PuzzleCaptcha({ isVerified, onVerify, hasError = false }
 
       try {
         const res = await fetch('/api/puzzle/challenge', { signal: AbortSignal.timeout(2500) });
-        if (res.ok) {
+        if (res.ok && isJsonResponse(res)) {
           const data = await res.json();
           setChallenge(data);
           return;
@@ -163,6 +157,9 @@ export default function PuzzleCaptcha({ isVerified, onVerify, hasError = false }
               durationMs
             })
           });
+          if (!isJsonResponse(res)) {
+            throw new Error('Non-JSON verify response');
+          }
           data = await res.json();
         } catch (fetchErr) {
           // If server verify failed, fall back to client verify

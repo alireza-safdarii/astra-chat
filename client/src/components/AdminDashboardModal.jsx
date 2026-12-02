@@ -33,15 +33,11 @@ import {
   Globe
 } from 'lucide-react';
 import CryptoJS from 'crypto-js';
-import { formatTime, getFieldBorderClass, copyToClipboard } from '../utils/helpers';
+import { formatTime, getFieldBorderClass, copyToClipboard, isStaticEdgeHost, isJsonResponse } from '../utils/helpers';
 
 const DEFAULT_SERVERLESS_HASH = CryptoJS.SHA256('Astra123!@#').toString();
 
-const isServerlessHost = () =>
-  typeof window !== 'undefined' &&
-  (window.location.hostname.endsWith('github.io') ||
-    window.location.hostname.includes('github') ||
-    window.location.protocol === 'file:');
+const isServerlessHost = isStaticEdgeHost;
 
 const getServerlessStoredHash = () => {
   try {
@@ -293,7 +289,7 @@ export default function AdminDashboardModal({
     if (!keyToUse) return;
     if (!silent) setLoading(true);
     try {
-      if (isServerlessHost() || keyToUse === 'serverless_edge_authenticated') {
+      if (isServerless || isServerlessHost() || keyToUse === 'serverless_edge_authenticated') {
         if (!loadServerlessDashboard(keyToUse)) {
           setIsAuthenticated(false);
           setAuthError('Invalid admin master password.');
@@ -306,7 +302,7 @@ export default function AdminDashboardModal({
           'x-admin-key': keyToUse
         }
       });
-      if (res.status === 404 || res.status === 405) {
+      if (res.status === 404 || res.status === 405 || !isJsonResponse(res)) {
         if (!loadServerlessDashboard(keyToUse)) {
           setIsAuthenticated(false);
           setAuthError('Invalid admin master password.');
@@ -421,7 +417,7 @@ export default function AdminDashboardModal({
     setLoading(true);
     setAuthError('');
     try {
-      if (isServerlessHost()) {
+      if (isServerless || isServerlessHost() || data?.isServerlessMode) {
         handleServerlessLogin();
         return;
       }
@@ -432,7 +428,7 @@ export default function AdminDashboardModal({
         body: JSON.stringify({ key: adminKey.trim() })
       });
 
-      if (res.status === 404 || res.status === 405) {
+      if (res.status === 404 || res.status === 405 || !isJsonResponse(res)) {
         handleServerlessLogin();
         return;
       }
@@ -529,7 +525,7 @@ export default function AdminDashboardModal({
     setPassFieldErrors({ currentPass: false, newPass: false, confirmPass: false });
     setPassChangeLoading(true);
     try {
-      if (isServerlessHost() || data?.isServerlessMode) {
+      if (isServerless || isServerlessHost() || data?.isServerlessMode) {
         const storedHash = getServerlessStoredHash();
         const currHash = CryptoJS.SHA256(currentPass.trim()).toString();
         if (currHash !== storedHash) {
@@ -581,7 +577,7 @@ export default function AdminDashboardModal({
   const handleClearErrors = async () => {
     if (!window.confirm('Clear all error and threat logs from memory?')) return;
     try {
-      if (isServerlessHost() || data?.isServerlessMode) {
+      if (isServerless || isServerlessHost() || data?.isServerlessMode) {
         sessionStorage.removeItem('astra_client_telemetry');
         setData(buildServerlessDashboardData({ joinedRooms, publicRooms, currentUsername, currentSocketId }));
         return;
@@ -604,7 +600,7 @@ export default function AdminDashboardModal({
       if (onDeleteRoom) {
         await onDeleteRoom(roomId);
       }
-      if (!isServerlessHost() && !data?.isServerlessMode) {
+      if (!isServerless && !isServerlessHost() && !data?.isServerlessMode) {
         await fetch(`/api/rooms/${encodeURIComponent(roomId)}`, {
           method: 'DELETE',
           headers: { 'x-admin-key': adminKey }

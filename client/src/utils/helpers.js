@@ -221,3 +221,42 @@ export const FIELD_ERROR_BOX_CLASS =
 export function getFieldBorderClass(hasError, defaultClass) {
   return hasError ? FIELD_ERROR_BOX_CLASS : defaultClass;
 }
+
+const STATIC_EDGE_HOST_SUFFIXES = [
+  '.github.io',
+  '.pages.dev',
+  '.workers.dev',
+  '.netlify.app',
+  '.vercel.app',
+];
+
+/**
+ * Detect static/edge hosting environments (GitHub Pages, Cloudflare Pages, Netlify, Vercel, file://)
+ * where no Express/Socket.IO backend exists unless explicitly overridden.
+ */
+export function isStaticEdgeHost() {
+  if (typeof window === 'undefined') return false;
+  try {
+    const forcedMode = typeof localStorage !== 'undefined' ? localStorage.getItem('astra_signaling_mode') : null;
+    if (forcedMode === 'serverless') return true;
+    if (forcedMode === 'socketio') return false;
+  } catch {}
+
+  const host = (window.location.hostname || '').toLowerCase();
+  if (window.location.protocol === 'file:') return true;
+  if (STATIC_EDGE_HOST_SUFFIXES.some((suffix) => host === suffix.slice(1) || host.endsWith(suffix))) {
+    return true;
+  }
+  try {
+    if (import.meta?.env?.VITE_SERVERLESS === 'true') return true;
+  } catch {}
+  return false;
+}
+
+/**
+ * Check whether an HTTP response advertises a JSON payload (prevents SPA HTML 200 fallbacks from breaking API detection).
+ */
+export function isJsonResponse(res) {
+  const ct = res?.headers?.get?.('content-type') || '';
+  return ct.toLowerCase().includes('application/json');
+}
