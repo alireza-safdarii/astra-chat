@@ -202,6 +202,7 @@ export default function CallModal({
   isVideoOn,
   isScreenSharing,
   isSpeakingSelf,
+  isMediaE2EEActive = false,
   callDuration,
   onToggleAudio,
   onToggleVideo,
@@ -372,9 +373,20 @@ export default function CallModal({
                   <h2 className="text-sm sm:text-base font-bold text-white truncate max-w-xs">
                     {roomName}
                   </h2>
-                  <span className="flex items-center gap-1 text-[10px] bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 px-2 py-0.5 rounded-full font-medium">
+                  <span
+                    className={`flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full font-medium border ${
+                      isMediaE2EEActive
+                        ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                        : 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
+                    }`}
+                    title={
+                      isMediaE2EEActive
+                        ? 'Application-layer ChaCha20 media frame encryption + DTLS-SRTP active'
+                        : 'Direct P2P DTLS-SRTP WebRTC encryption'
+                    }
+                  >
                     <Shield className="w-3 h-3" />
-                    <span>WebRTC E2EE</span>
+                    <span>{isMediaE2EEActive ? 'ChaCha20 Frame-E2EE' : 'WebRTC E2EE'}</span>
                   </span>
                 </div>
                 <div className="flex items-center gap-2 text-xs text-gray-400">

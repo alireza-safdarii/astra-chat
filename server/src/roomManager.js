@@ -26,14 +26,19 @@ class RoomManager {
   /**
    * Register or update a user's global session on socket connection
    */
-  registerUserSession(socketId, username) {
+  registerUserSession(socketId, username, ecdhPubKey = null) {
     let session = this.userSessions.get(socketId);
     const now = Date.now();
+    const safeEcdhPub = typeof ecdhPubKey === 'string' && ecdhPubKey.length > 0 && ecdhPubKey.length <= 128
+      ? ecdhPubKey.trim()
+      : null;
+
     if (!session) {
       session = {
         socketId,
         username: username || 'Anonymous User',
         hasSetUsername: Boolean(username && username !== 'Anonymous User'),
+        ecdhPubKey: safeEcdhPub,
         rooms: new Set(),
         rateLimiter: { timestamps: [] },
         createdAt: now,
@@ -47,9 +52,41 @@ class RoomManager {
           session.hasSetUsername = true;
         }
       }
+      if (safeEcdhPub) {
+        session.ecdhPubKey = safeEcdhPub;
+      }
       session.lastActivityAt = now;
     }
     return session;
+  }
+
+  /**
+   * Look up an active user's ephemeral X25519 ECDH public key in RAM.
+   */
+  getUserEcdhPublicKey(targetIdentifier) {
+    if (!targetIdentifier || typeof targetIdentifier !== 'string') return null;
+    const trimmed = targetIdentifier.trim();
+    const lower = trimmed.toLowerCase();
+
+    const bySocket = this.userSessions.get(trimmed);
+    if (bySocket && bySocket.ecdhPubKey) {
+      return {
+        socketId: bySocket.socketId,
+        username: bySocket.username,
+        ecdhPubKey: bySocket.ecdhPubKey
+      };
+    }
+
+    for (const sess of this.userSessions.values()) {
+      if (sess.username && sess.username.trim().toLowerCase() === lower && sess.ecdhPubKey) {
+        return {
+          socketId: sess.socketId,
+          username: sess.username,
+          ecdhPubKey: sess.ecdhPubKey
+        };
+      }
+    }
+    return null;
   }
 
   /**
@@ -119,7 +156,7 @@ class RoomManager {
   /**
    * Set or update username for a socket
    */
-  setUsername(socketId, username) {
+  setUsername(socketId, username, ecdhPubKey = null) {
     const trimmed = (username || '').trim();
     if (trimmed.length < LIMITS.MIN_USERNAME_LENGTH || trimmed.length > LIMITS.MAX_USERNAME_LENGTH) {
       return {
@@ -127,11 +164,11 @@ class RoomManager {
         message: `Username must be between ${LIMITS.MIN_USERNAME_LENGTH} and ${LIMITS.MAX_USERNAME_LENGTH} characters.`
       };
     }
-    const session = this.registerUserSession(socketId, trimmed);
+    const session = this.registerUserSession(socketId, trimmed, ecdhPubKey);
     session.username = trimmed;
     session.hasSetUsername = true;
     session.lastActivityAt = Date.now();
-    return { success: true, username: trimmed };
+    return { success: true, username: trimmed, ecdhPubKey: session.ecdhPubKey || null };
   }
 
   /**
@@ -161,6 +198,7 @@ class RoomManager {
     const userObj = {
       socketId: creatorSocketId,
       username: session.username,
+      ecdhPubKey: session.ecdhPubKey || null,
       isAdmin: true,
       joinedAt: Date.now()
     };
@@ -247,6 +285,7 @@ class RoomManager {
         existingUserByUsername.socketId = socketId;
         existingUserByUsername.isOnline = true;
         existingUserByUsername.disconnectedAt = null;
+        if (session.ecdhPubKey) existingUserByUsername.ecdhPubKey = session.ecdhPubKey;
         room.users.set(socketId, existingUserByUsername);
 
         if (room.creatorSocketId === oldSocketId) {
@@ -255,6 +294,7 @@ class RoomManager {
       } else {
         existingUserByUsername.isOnline = true;
         existingUserByUsername.disconnectedAt = null;
+        if (session.ecdhPubKey) existingUserByUsername.ecdhPubKey = session.ecdhPubKey;
       }
 
       // If user is alone in the room or in direct chat, ensure admin privileges
@@ -349,6 +389,7 @@ class RoomManager {
     const userObj = {
       socketId,
       username: chosenUsername,
+      ecdhPubKey: session.ecdhPubKey || null,
       isAdmin,
       joinedAt: existingUser ? existingUser.joinedAt : Date.now(),
       joinedViaInviteToken: inviteToken || null
@@ -762,7 +803,7 @@ class RoomManager {
     }
 
     // Validate payload envelope
-    const { id, iv, ciphertext, clientTimestamp } = messagePayload || {};
+    const { id, iv, ciphertext, clientTimestamp, senderEcdhPubKey, recipientEcdhPubKey, cryptoVersion } = messagePayload || {};
     if (!id || typeof id !== 'string' || !iv || typeof iv !== 'string' || !ciphertext || typeof ciphertext !== 'string') {
       return { error: 'INVALID_PAYLOAD', message: 'Invalid encrypted payload format.' };
     }
@@ -773,6 +814,8 @@ class RoomManager {
       return { error: 'PAYLOAD_TOO_LARGE', message: 'Message payload exceeds maximum allowed size.' };
     }
 
+    const safePubField = (val) => (typeof val === 'string' && val.length <= 128 ? val : undefined);
+
     const messageEnvelope = {
       id,
       roomId,
@@ -780,6 +823,9 @@ class RoomManager {
       senderSocketId: socketId,
       iv,
       ciphertext,
+      ...(safePubField(senderEcdhPubKey) ? { senderEcdhPubKey: safePubField(senderEcdhPubKey) } : {}),
+      ...(safePubField(recipientEcdhPubKey) ? { recipientEcdhPubKey: safePubField(recipientEcdhPubKey) } : {}),
+      ...(safePubField(cryptoVersion) ? { cryptoVersion: safePubField(cryptoVersion) } : {}),
       timestamp: clientTimestamp || now
     };
 

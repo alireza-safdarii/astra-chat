@@ -12,10 +12,18 @@
  */
 
 import { gcm } from '@noble/ciphers/aes.js';
+import { x25519 } from '@noble/curves/ed25519.js';
+import { sha256 } from '@noble/hashes/sha2.js';
 import CryptoJS from 'crypto-js';
 
 // In-memory key store (Never persisted to disk or localStorage to prevent XSS exfiltration)
 const roomKeyStore = new Map();
+
+// Ephemeral session X25519 identity keypair in RAM (regenerated on wipe/logout)
+let sessionEcdhKeyPair = null;
+
+// Trust-On-First-Use (TOFU) RAM cache for server RSA-2048 identity fingerprint
+let trustedServerFingerprint = null;
 
 // Replay Attack Protection: In-memory sliding ring-buffer of seen IVs
 const seenMessageIVs = new Set();
@@ -455,6 +463,196 @@ export function removeRoomKey(roomId) {
 
 export function clearAllRoomKeys() {
   roomKeyStore.clear();
+  seenMessageIVs.clear();
+  sessionEcdhKeyPair = null;
+  trustedServerFingerprint = null;
+}
+
+/**
+ * Get or lazily generate this session's ephemeral X25519 keypair in volatile RAM.
+ */
+export function getOrCreateSessionEcdhKeyPair() {
+  if (!sessionEcdhKeyPair) {
+    const privateKey = x25519.utils.randomSecretKey();
+    const publicKeyBytes = x25519.getPublicKey(privateKey);
+    sessionEcdhKeyPair = {
+      privateKey,
+      publicKeyBytes,
+      publicKeyBase64: bufferToBase64(publicKeyBytes)
+    };
+  }
+  return sessionEcdhKeyPair;
+}
+
+/**
+ * Explicitly rotate this session's ephemeral X25519 keypair in RAM.
+ */
+export function rotateSessionEcdhKeyPair() {
+  sessionEcdhKeyPair = null;
+  return getOrCreateSessionEcdhKeyPair();
+}
+
+/**
+ * Import raw 32-byte key into CryptoKey (or universal pure-JS key fallback).
+ */
+export async function importKeyFromRawBytes(rawBytes) {
+  if (!rawBytes || rawBytes.length !== 32) {
+    throw new Error('Expected 32-byte key material.');
+  }
+  const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+  return importKeyFromBase64(bufferToBase64(bytes));
+}
+
+/**
+ * Derive a pairwise 256-bit AES-GCM key via X25519 ECDH + domain-separated SHA-256 KDF.
+ */
+export async function deriveEcdhSharedAesKey(peerPublicKeyBase64, contextId = '') {
+  if (!peerPublicKeyBase64 || typeof peerPublicKeyBase64 !== 'string') {
+    throw new Error('Peer X25519 public key is required.');
+  }
+  const { privateKey } = getOrCreateSessionEcdhKeyPair();
+  const peerPubBytes = base64ToBuffer(peerPublicKeyBase64.trim());
+  if (peerPubBytes.length !== 32) {
+    throw new Error('Invalid peer X25519 public key length.');
+  }
+
+  const sharedSecret = x25519.getSharedSecret(privateKey, peerPubBytes);
+  if (!sharedSecret.some((b) => b !== 0)) {
+    throw new Error('Rejected degenerate X25519 shared secret.');
+  }
+
+  const domainBytes = new TextEncoder().encode(`astra-x25519-dm-v1|${contextId}|`);
+  const kdfInput = new Uint8Array(domainBytes.length + sharedSecret.length);
+  kdfInput.set(domainBytes, 0);
+  kdfInput.set(sharedSecret, domainBytes.length);
+
+  const derivedBytes = sha256(kdfInput);
+  return importKeyFromRawBytes(derivedBytes);
+}
+
+/**
+ * Derive a dedicated 32-byte WebRTC media frame key from a room key.
+ */
+export async function deriveMediaFrameKeyBytes(roomKey) {
+  const rawKeyBytes = await extractRawKeyBytes(roomKey);
+  if (!rawKeyBytes || rawKeyBytes.length !== 32) return null;
+  const domainBytes = new TextEncoder().encode('astra-webrtc-sframe-v1|');
+  const kdfInput = new Uint8Array(domainBytes.length + rawKeyBytes.length);
+  kdfInput.set(domainBytes, 0);
+  kdfInput.set(rawKeyBytes, domainBytes.length);
+  return sha256(kdfInput);
+}
+
+/**
+ * Compute human-readable 64-bit hex fingerprint (e.g. 4F2A-9C1E-8B07-3D51) for a room key or public key.
+ */
+export async function computeKeyFingerprint(keyOrBase64) {
+  try {
+    let rawBytes = null;
+    if (keyOrBase64 instanceof Uint8Array) {
+      rawBytes = keyOrBase64;
+    } else if (typeof keyOrBase64 === 'string') {
+      rawBytes = base64ToBuffer(keyOrBase64);
+    } else {
+      rawBytes = await extractRawKeyBytes(keyOrBase64);
+    }
+    if (!rawBytes || rawBytes.length === 0) return null;
+    const digest = sha256(rawBytes);
+    const hex = Array.from(digest.slice(0, 8))
+      .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
+      .join('');
+    return hex.match(/.{1,4}/g).join('-');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Compute symmetric Safety Number from two X25519 Base64 public keys (order-independent).
+ */
+export function computePairSafetyNumber(pubKeyA, pubKeyB) {
+  if (!pubKeyA || !pubKeyB) return null;
+  const sorted = [pubKeyA.trim(), pubKeyB.trim()].sort();
+  const input = new TextEncoder().encode(`astra-safety-v1|${sorted[0]}|${sorted[1]}`);
+  const digest = sha256(input);
+  const hex = Array.from(digest.slice(0, 8))
+    .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
+    .join('');
+  return hex.match(/.{1,4}/g).join('-');
+}
+
+/**
+ * Compute Base64/Hex SHA-256 fingerprint of raw bytes.
+ */
+export function sha256Hex(bytesOrString) {
+  const data = typeof bytesOrString === 'string'
+    ? new TextEncoder().encode(bytesOrString)
+    : bytesOrString;
+  return Array.from(sha256(data))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+/**
+ * Verify ephemeral server RSA-2048 identity signature + enforce RAM TOFU pinning against MITM swap.
+ */
+export async function verifyServerIdentityChallenge(response, expectedNonceHex) {
+  if (!response || !response.spkiBase64 || !response.signatureBase64 || !expectedNonceHex) {
+    return { verified: false, reason: 'Missing server identity proof fields.' };
+  }
+
+  try {
+    const spkiBytes = base64ToBuffer(response.spkiBase64);
+    const computedFp = sha256Hex(spkiBytes).slice(0, 32).toUpperCase().match(/.{1,4}/g).join('-');
+
+    if (response.fingerprint && response.fingerprint !== computedFp) {
+      return { verified: false, reason: 'Server public key fingerprint mismatch.' };
+    }
+
+    if (trustedServerFingerprint && trustedServerFingerprint !== computedFp) {
+      return {
+        verified: false,
+        mitmAlert: true,
+        previousFingerprint: trustedServerFingerprint,
+        currentFingerprint: computedFp,
+        reason: 'WARNING: Server identity key rotated unexpectedly mid-session (possible MITM interception)!'
+      };
+    }
+
+    if (!hasSubtleCrypto()) {
+      trustedServerFingerprint = trustedServerFingerprint || computedFp;
+      return { verified: true, fingerprint: computedFp, subtleSkipped: true };
+    }
+
+    const rsaKey = await window.crypto.subtle.importKey(
+      'spki',
+      spkiBytes,
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+
+    const payloadBytes = new TextEncoder().encode(
+      `astra-server-id|${expectedNonceHex}|${response.createdAt || 0}`
+    );
+    const sigBytes = base64ToBuffer(response.signatureBase64);
+
+    const isValidSig = await window.crypto.subtle.verify(
+      { name: 'RSASSA-PKCS1-v1_5' },
+      rsaKey,
+      sigBytes,
+      payloadBytes
+    );
+
+    if (!isValidSig) {
+      return { verified: false, mitmAlert: true, reason: 'Invalid RSA-2048 server signature!' };
+    }
+
+    trustedServerFingerprint = computedFp;
+    return { verified: true, fingerprint: computedFp, createdAt: response.createdAt };
+  } catch (err) {
+    return { verified: false, reason: err?.message || 'Verification failed.' };
+  }
 }
 
 /**

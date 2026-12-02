@@ -26,7 +26,11 @@ import {
   BellOff,
   Paperclip,
   Trash2,
-  Edit2
+  Edit2,
+  Search,
+  Image,
+  ChevronUp,
+  AlertTriangle
 } from 'lucide-react';
 import MessageBubble from './MessageBubble';
 import EmojiPicker from './EmojiPicker';
@@ -34,7 +38,14 @@ import CallBanner from './CallBanner';
 import ChatSettingsModal from './ChatSettingsModal';
 import P2PFileTransferBubble from './P2PFileTransferBubble';
 import FileTransferModal from './FileTransferModal';
+import ImageLightboxModal from './ImageLightboxModal';
 import { getAvatarGradient, getInitials, copyToClipboard, getUsernameColor, getFieldBorderClass } from '../utils/helpers';
+import {
+  compressImageForE2EE,
+  MAX_INLINE_IMAGES_PER_MSG,
+  TOTAL_IMAGES_BUDGET_BYTES,
+  formatCompactBytes
+} from '../utils/imageHelper';
 
 export default function ChatArea({
   room,
@@ -78,7 +89,8 @@ export default function ChatArea({
   onAcceptP2PFile,
   onDeclineP2PFile,
   onCancelP2PFile,
-  spamCooldownSeconds = 0
+  spamCooldownSeconds = 0,
+  serverIdentityStatus = null
 }) {
   const [inputText, setInputText] = useState('');
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
@@ -90,11 +102,41 @@ export default function ChatArea({
   const [selectedMessage, setSelectedMessage] = useState(null);
   const [editingMessage, setEditingMessage] = useState(null);
 
+  // Inline compressed E2EE images & Lightbox state
+  const [pendingImages, setPendingImages] = useState([]);
+  const [compressingImages, setCompressingImages] = useState(false);
+  const [previewImage, setPreviewImage] = useState(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+
+  // In-chat encrypted-RAM search state
+  const [showSearch, setShowSearch] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchMatchCursor, setSearchMatchCursor] = useState(0);
+
+  // @mention autocomplete state
+  const [mentionState, setMentionState] = useState(null);
+  const [mentionCursor, setMentionCursor] = useState(0);
+
   const messagesEndRef = useRef(null);
   const scrollContainerRef = useRef(null);
   const textareaRef = useRef(null);
   const fileInputRef = useRef(null);
+  const imageInputRef = useRef(null);
+  const searchInputRef = useRef(null);
+  const messageRefsMap = useRef({});
   const typingTimeoutRef = useRef(null);
+
+  // Reset per-room transient composer/search UI when switching chats
+  useEffect(() => {
+    setPendingImages([]);
+    setPreviewImage(null);
+    setShowSearch(false);
+    setSearchQuery('');
+    setSearchMatchCursor(0);
+    setMentionState(null);
+    setMentionCursor(0);
+    setIsDraggingFile(false);
+  }, [room?.id]);
 
   // Swipe right gesture to exit chat view
   const chatTouchStartXRef = useRef(null);
@@ -186,14 +228,250 @@ export default function ChatArea({
     setPendingFile(file);
   };
 
+  // Compute in-chat search matches cleanly over decrypted RAM messages
+  const normalizedSearchQuery = showSearch ? searchQuery.trim().toLowerCase() : '';
+  const searchMatches = React.useMemo(() => {
+    if (!normalizedSearchQuery) return [];
+    return (messages || [])
+      .filter((msg) => {
+        if (!msg || msg.isP2PFile || msg.deleted) return false;
+        const body = (msg.plaintext || '').toLowerCase();
+        const sender = (msg.sender || '').toLowerCase();
+        return body.includes(normalizedSearchQuery) || sender.includes(normalizedSearchQuery);
+      })
+      .map((msg) => msg.id);
+  }, [messages, normalizedSearchQuery]);
+
+  const activeSearchMatchId =
+    searchMatches.length > 0
+      ? searchMatches[Math.min(searchMatchCursor, searchMatches.length - 1)]
+      : null;
+
+  useEffect(() => {
+    if (searchMatches.length > 0) {
+      setSearchMatchCursor(searchMatches.length - 1);
+    } else {
+      setSearchMatchCursor(0);
+    }
+  }, [normalizedSearchQuery, searchMatches.length]);
+
+  useEffect(() => {
+    if (!activeSearchMatchId) return;
+    const node = messageRefsMap.current[activeSearchMatchId];
+    if (node && typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [activeSearchMatchId, searchMatchCursor]);
+
+  const handleStepSearch = (direction) => {
+    if (searchMatches.length === 0) return;
+    setSearchMatchCursor((prev) => {
+      const next = prev + direction;
+      if (next < 0) return searchMatches.length - 1;
+      if (next >= searchMatches.length) return 0;
+      return next;
+    });
+  };
+
+  // Compute @mention candidates from active room members
+  const mentionCandidates = React.useMemo(() => {
+    if (!mentionState) return [];
+    const q = mentionState.query.toLowerCase();
+    return (users || [])
+      .filter(
+        (u) =>
+          u?.username &&
+          (!currentUsername || u.username.toLowerCase() !== currentUsername.toLowerCase()) &&
+          (!q || u.username.toLowerCase().includes(q))
+      )
+      .slice(0, 6);
+  }, [mentionState, users, currentUsername]);
+
+  const updateMentionDetector = (textValue, selectionStart) => {
+    const cursorPos = typeof selectionStart === 'number' ? selectionStart : textValue.length;
+    const beforeCursor = textValue.slice(0, cursorPos);
+    const match = beforeCursor.match(/(?:^|\s)@([a-zA-Z0-9_-]{0,24})$/);
+    if (!match) {
+      setMentionState(null);
+      return;
+    }
+    const query = match[1] || '';
+    const atIndex = beforeCursor.lastIndexOf('@');
+    if (atIndex === -1) {
+      setMentionState(null);
+      return;
+    }
+    setMentionState({ query, startIdx: atIndex, endIdx: cursorPos });
+    setMentionCursor(0);
+  };
+
+  const applyMentionCandidate = (candidateUsername) => {
+    if (!mentionState || !candidateUsername) return;
+    const prefix = inputText.slice(0, mentionState.startIdx);
+    const suffix = inputText.slice(mentionState.endIdx);
+    const insertion = `@${candidateUsername} `;
+    const nextValue = prefix + insertion + suffix;
+    const nextCaret = prefix.length + insertion.length;
+    setInputText(nextValue);
+    setMentionState(null);
+    setMentionCursor(0);
+    setTimeout(() => {
+      if (textareaRef.current) {
+        textareaRef.current.focus();
+        textareaRef.current.selectionStart = textareaRef.current.selectionEnd = nextCaret;
+        textareaRef.current.style.height = 'auto';
+        textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 120)}px`;
+      }
+    }, 0);
+  };
+
+  // Compress & queue inline images strictly under server 64 KB E2EE payload cap
+  const processInlineImages = async (rawFiles) => {
+    const fileList = Array.from(rawFiles || []).filter((f) => f && f.type && f.type.startsWith('image/'));
+    if (fileList.length === 0) return;
+
+    if (editingMessage) {
+      addToast?.('Finish editing or cancel before attaching new images.', 'info');
+      return;
+    }
+
+    const availableSlots = MAX_INLINE_IMAGES_PER_MSG - pendingImages.length;
+    if (availableSlots <= 0) {
+      addToast?.(`Maximum ${MAX_INLINE_IMAGES_PER_MSG} inline images per message.`, 'error');
+      return;
+    }
+
+    const toProcess = fileList.slice(0, availableSlots);
+    if (fileList.length > availableSlots) {
+      addToast?.(`Only ${availableSlots} more image(s) allowed (max ${MAX_INLINE_IMAGES_PER_MSG} per message).`, 'info');
+    }
+
+    const usedBytes = pendingImages.reduce((acc, item) => acc + (item.bytes || 0), 0);
+    const remainingBudget = TOTAL_IMAGES_BUDGET_BYTES - usedBytes;
+    if (remainingBudget < 6000) {
+      addToast?.('Inline image size budget reached for this message (64 KB encrypted cap). Send these first or use Paperclip for 1 GB P2P.', 'error');
+      return;
+    }
+
+    const perImageBudget = Math.max(8500, Math.floor(remainingBudget / toProcess.length));
+    setCompressingImages(true);
+    try {
+      const processed = [];
+      for (const file of toProcess) {
+        try {
+          const compressed = await compressImageForE2EE(file, {
+            maxDataUrlBytes: perImageBudget,
+            maxDimension: 1280
+          });
+          processed.push({
+            id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+            dataUrl: compressed.dataUrl,
+            width: compressed.width,
+            height: compressed.height,
+            bytes: compressed.bytes,
+            name: compressed.name
+          });
+        } catch (err) {
+          addToast?.(err?.message || `Could not attach ${file.name}. Use Paperclip for P2P transfer.`, 'error');
+        }
+      }
+      if (processed.length > 0) {
+        setPendingImages((prev) => [...prev, ...processed].slice(0, MAX_INLINE_IMAGES_PER_MSG));
+      }
+    } finally {
+      setCompressingImages(false);
+    }
+  };
+
+  const handleImageFilesSelected = (e) => {
+    const files = e.target.files;
+    if (files && files.length > 0) {
+      processInlineImages(files);
+    }
+    e.target.value = '';
+  };
+
+  const handlePaste = (e) => {
+    if (isUserBlocked) return;
+    const items = Array.from(e.clipboardData?.items || []);
+    const imageFiles = [];
+    for (const item of items) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) imageFiles.push(f);
+      }
+    }
+    if (imageFiles.length === 0 && e.clipboardData?.files?.length) {
+      for (const f of Array.from(e.clipboardData.files)) {
+        if (f.type && f.type.startsWith('image/')) imageFiles.push(f);
+      }
+    }
+    if (imageFiles.length > 0) {
+      const plain = e.clipboardData?.getData('text/plain');
+      if (!plain) {
+        e.preventDefault();
+      }
+      processInlineImages(imageFiles);
+    }
+  };
+
+  const handleDragOver = (e) => {
+    if (isUserBlocked) return;
+    if (e.dataTransfer?.types?.includes('Files')) {
+      e.preventDefault();
+      if (!isDraggingFile) setIsDraggingFile(true);
+    }
+  };
+
+  const handleDragLeave = (e) => {
+    if (!e.currentTarget.contains(e.relatedTarget)) {
+      setIsDraggingFile(false);
+    }
+  };
+
+  const handleDrop = (e) => {
+    e.preventDefault();
+    setIsDraggingFile(false);
+    if (isUserBlocked) return;
+
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (files.length === 0) return;
+
+    const MAX_INLINE_INPUT = 15 * 1024 * 1024;
+    const inlineImages = files.filter((f) => f.type?.startsWith('image/') && f.size > 0 && f.size <= MAX_INLINE_INPUT);
+    const nonInlineFiles = files.filter((f) => !f.type?.startsWith('image/') || f.size > MAX_INLINE_INPUT || f.size === 0);
+
+    if (inlineImages.length > 0 && nonInlineFiles.length === 0) {
+      processInlineImages(inlineImages);
+      return;
+    }
+
+    const firstFile = nonInlineFiles[0] || files[0];
+    const MAX_1GB = 1024 * 1024 * 1024;
+    if (firstFile.size > MAX_1GB) {
+      addToast?.(
+        `File size exceeds 1 GB limit! Selected file is ${(firstFile.size / (1024 * 1024 * 1024)).toFixed(2)} GB.`,
+        'error'
+      );
+      return;
+    }
+    if (firstFile.size === 0) {
+      addToast?.('Cannot send empty files (0 bytes).', 'error');
+      return;
+    }
+    setPendingFile(firstFile);
+  };
+
   // Auto scroll to bottom
   const scrollToBottom = (behavior = 'smooth') => {
     messagesEndRef.current?.scrollIntoView({ behavior });
   };
 
   useEffect(() => {
-    scrollToBottom('auto');
-  }, [messages?.length]);
+    if (!showSearch) {
+      scrollToBottom('auto');
+    }
+  }, [messages?.length, showSearch]);
 
   // Handle scroll detection
   const handleScroll = () => {
@@ -205,7 +483,9 @@ export default function ChatArea({
 
   // Handle text input change & typing trigger
   const handleInputChange = (e) => {
-    setInputText(e.target.value);
+    const val = e.target.value;
+    setInputText(val);
+    updateMentionDetector(val, e.target.selectionStart);
 
     // Auto resize textarea height
     if (textareaRef.current) {
@@ -226,7 +506,13 @@ export default function ChatArea({
   // Handle send or edit message
   const handleSend = async () => {
     const trimmed = inputText.trim();
-    if (!trimmed) return;
+    const imagesSnapshot = editingMessage ? [] : [...pendingImages];
+    if (!trimmed && imagesSnapshot.length === 0) return;
+
+    if (compressingImages) {
+      addToast?.('Wait a moment while image compression finishes...', 'info');
+      return;
+    }
 
     if (spamCooldownSeconds > 0) {
       addToast?.(`Anti-spam cooldown: please wait ${spamCooldownSeconds}s.`, 'error');
@@ -240,10 +526,12 @@ export default function ChatArea({
       setEditingMessage(null);
     } else {
       setReplyingTo(null);
+      setPendingImages([]);
     }
 
     setInputText('');
     setShowEmojiPicker(false);
+    setMentionState(null);
 
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
@@ -255,16 +543,44 @@ export default function ChatArea({
     }
 
     if (!editingMessage) {
-      const sent = await onSendMessage(trimmed, replySnapshot);
+      const sent = await onSendMessage(trimmed, replySnapshot, imagesSnapshot);
       if (sent === false) {
         setInputText((curr) => curr || trimmed);
         if (replySnapshot) setReplyingTo((curr) => curr || replySnapshot);
+        if (imagesSnapshot.length > 0) {
+          setPendingImages((curr) => (curr.length > 0 ? curr : imagesSnapshot));
+        }
       }
     }
   };
 
-  // Keyboard events: Mobile Enter inserts newline natively; Desktop Enter sends, Shift/Ctrl+Enter inserts newline
+  // Keyboard events: Handle @mention dropdown first, then Mobile/Desktop Enter semantics
   const handleKeyDown = (e) => {
+    if (mentionState && mentionCandidates.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setMentionCursor((prev) => (prev + 1) % mentionCandidates.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setMentionCursor((prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        const chosen = mentionCandidates[Math.min(mentionCursor, mentionCandidates.length - 1)];
+        if (chosen) applyMentionCandidate(chosen.username);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setMentionState(null);
+        return;
+      }
+    }
+
     if (e.key === 'Enter') {
       const isMobile = typeof navigator !== 'undefined' && (
         /Mobi|Android|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) ||
@@ -298,11 +614,31 @@ export default function ChatArea({
     }
   };
 
-  // Global Esc key listener: exit chat view (back to sidebar / empty state) without leaving room
+  // Global keyboard shortcuts: Ctrl/Cmd+F opens in-chat search; Esc closes overlays step-by-step
   useEffect(() => {
     const handleGlobalKeyDown = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && room) {
+        e.preventDefault();
+        setShowSearch(true);
+        setTimeout(() => searchInputRef.current?.focus(), 0);
+        return;
+      }
+
       if (e.key === 'Escape') {
         // 1. If any modal or popup is open, close it first
+        if (previewImage) {
+          setPreviewImage(null);
+          return;
+        }
+        if (mentionState) {
+          setMentionState(null);
+          return;
+        }
+        if (showSearch) {
+          setShowSearch(false);
+          setSearchQuery('');
+          return;
+        }
         if (showSettingsModal) {
           setShowSettingsModal(false);
           return;
@@ -341,7 +677,7 @@ export default function ChatArea({
 
     window.addEventListener('keydown', handleGlobalKeyDown);
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-  }, [showSettingsModal, showEmojiPicker, pendingFile, replyingTo, onBackToSidebar]);
+  }, [room, previewImage, mentionState, showSearch, showSettingsModal, showEmojiPicker, pendingFile, selectedMessage, editingMessage, replyingTo, onBackToSidebar]);
 
   // Insert emoji
   const handleSelectEmoji = (emoji) => {
@@ -427,8 +763,24 @@ export default function ChatArea({
     <div
       onTouchStart={handleChatTouchStart}
       onTouchEnd={handleChatTouchEnd}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
       className="flex-1 h-full flex flex-col bg-gray-100 dark:bg-tg-dark relative overflow-hidden"
     >
+      {/* Drag & Drop File Overlay */}
+      {isDraggingFile && (
+        <div className="absolute inset-0 z-40 bg-tg-blue/15 backdrop-blur-sm border-4 border-dashed border-tg-blue m-3 rounded-3xl flex flex-col items-center justify-center pointer-events-none animate-fade-in">
+          <div className="p-4 rounded-2xl bg-white dark:bg-tg-dark-sidebar shadow-xl border border-tg-blue/30 text-center max-w-xs">
+            <Image className="w-8 h-8 text-tg-blue mx-auto mb-2" />
+            <p className="text-sm font-bold text-gray-900 dark:text-white">Drop file or image to send</p>
+            <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-0.5">
+              Images compress inline for E2EE chat; other files send via direct 1 GB WebRTC P2P.
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Top Header Bar */}
       <div className="h-16 px-2.5 sm:px-4 bg-white dark:bg-tg-dark-sidebar border-b border-gray-200 dark:border-tg-dark-border flex items-center justify-between z-10 shadow-sm shrink-0">
         <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1">
@@ -487,13 +839,27 @@ export default function ChatArea({
                     <span>Admin</span>
                   </span>
                 )}
-                <span
-                  className="hidden sm:inline-flex items-center gap-1 text-[10px] bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 px-2 py-0.5 rounded-full font-medium shrink-0"
-                  title="End-to-End Encryption (AES-256-GCM) is Active"
-                >
-                  <Lock className="w-2.5 h-2.5" />
-                  <span>AES-256</span>
-                </span>
+                {serverIdentityStatus?.mitmAlert ? (
+                  <span
+                    className="hidden sm:inline-flex items-center gap-1 text-[10px] bg-rose-500/15 text-rose-500 px-2 py-0.5 rounded-full font-bold shrink-0 animate-pulse"
+                    title="Warning: Server ephemeral RSA identity key changed mid-session!"
+                  >
+                    <AlertTriangle className="w-2.5 h-2.5" />
+                    <span>Key Alert</span>
+                  </span>
+                ) : (
+                  <span
+                    className="hidden sm:inline-flex items-center gap-1 text-[10px] bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 px-2 py-0.5 rounded-full font-medium shrink-0"
+                    title={
+                      room?.isDirect && room?.keyMode === 'x25519-ecdh'
+                        ? 'Per-Pair X25519 ECDH + AES-256-GCM Active'
+                        : 'End-to-End Encryption (AES-256-GCM) Active'
+                    }
+                  >
+                    <Lock className="w-2.5 h-2.5" />
+                    <span>{room?.isDirect && room?.keyMode === 'x25519-ecdh' ? 'X25519 ECDH' : 'AES-256'}</span>
+                  </span>
+                )}
               </div>
               <div className="text-[11px] sm:text-xs text-tg-blue flex items-center gap-1 truncate">
                 <span>{room.isDirect ? (users.length > 1 ? 'online' : 'offline') : `${users.length} online`}</span>
@@ -504,6 +870,27 @@ export default function ChatArea({
 
         {/* Action Buttons in Header */}
         <div className="flex items-center gap-0.5 sm:gap-1.5 shrink-0">
+          {/* In-Chat Search Trigger */}
+          <button
+            onClick={() => {
+              const next = !showSearch;
+              setShowSearch(next);
+              if (next) {
+                setTimeout(() => searchInputRef.current?.focus(), 0);
+              } else {
+                setSearchQuery('');
+              }
+            }}
+            className={`p-2 rounded-xl transition-colors active:scale-95 ${
+              showSearch
+                ? 'bg-tg-blue text-white'
+                : 'text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-tg-dark-panel'
+            }`}
+            title="Search decrypted messages (Ctrl+F)"
+          >
+            <Search className="w-4 h-4" />
+          </button>
+
           {/* Call Actions */}
           {activeCall && activeCall.participantCount > 0 ? (
             <button
@@ -576,6 +963,71 @@ export default function ChatArea({
           )}
         </div>
       </div>
+
+      {/* Top Header Close -> In-Chat Search Bar */}
+      {showSearch && (
+        <div className="px-3 py-2 bg-white dark:bg-tg-dark-sidebar border-b border-gray-200 dark:border-tg-dark-border flex items-center gap-2 z-10 animate-fade-in shrink-0">
+          <div className="relative flex-1 max-w-md">
+            <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleStepSearch(e.shiftKey ? 1 : -1);
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setShowSearch(false);
+                  setSearchQuery('');
+                }
+              }}
+              placeholder="Search decrypted messages in memory..."
+              className="w-full pl-8 pr-3 py-1.5 bg-gray-100 dark:bg-tg-dark-panel border border-transparent focus:border-tg-blue rounded-xl text-xs text-gray-900 dark:text-gray-100 placeholder-gray-400 focus:outline-none"
+            />
+          </div>
+          {searchQuery.trim() && (
+            <span className="text-[11px] font-mono text-gray-500 dark:text-gray-400 shrink-0">
+              {searchMatches.length > 0
+                ? `${Math.min(searchMatchCursor, searchMatches.length - 1) + 1}/${searchMatches.length}`
+                : '0/0'}
+            </span>
+          )}
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleStepSearch(-1)}
+              disabled={searchMatches.length === 0}
+              className="p-1.5 rounded-lg text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-tg-dark-panel disabled:opacity-40"
+              title="Older match"
+            >
+              <ChevronUp className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => handleStepSearch(1)}
+              disabled={searchMatches.length === 0}
+              className="p-1.5 rounded-lg text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-tg-dark-panel disabled:opacity-40"
+              title="Newer match"
+            >
+              <ChevronDown className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowSearch(false);
+                setSearchQuery('');
+              }}
+              className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-tg-dark-panel"
+              title="Close search"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Active Call Banner */}
       <CallBanner
@@ -651,10 +1103,23 @@ export default function ChatArea({
       >
         {/* Security E2EE pill at the start of conversation */}
         <div className="flex justify-center my-3 px-4">
-          <div className="bg-emerald-500/10 border border-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-xs px-4 py-2 rounded-2xl flex items-center gap-2 max-w-md text-center backdrop-blur-sm shadow-sm">
+          <div className="bg-emerald-500/10 border border-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-xs px-4 py-2 rounded-2xl flex flex-col sm:flex-row items-center gap-2 max-w-lg text-center backdrop-blur-sm shadow-sm">
             <Lock className="w-4 h-4 shrink-0 text-emerald-500" />
             <span>
-              Messages in this room are end-to-end encrypted with <strong>AES-256-GCM</strong>. The server cannot inspect message contents.
+              {room?.isDirect && room?.keyMode === 'x25519-ecdh' ? (
+                <>
+                  Direct chat secured with ephemeral <strong>X25519 ECDH + AES-256-GCM</strong>.
+                  {room?.safetyNumber ? (
+                    <span className="block text-[10px] font-mono opacity-85 mt-0.5">
+                      Safety Number: {room.safetyNumber}
+                    </span>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  Messages in this room are end-to-end encrypted with <strong>AES-256-GCM</strong>. The server cannot inspect message contents.
+                </>
+              )}
             </span>
           </div>
         </div>
@@ -704,20 +1169,31 @@ export default function ChatArea({
 
           const isOwn = msg.sender === currentUsername;
           return (
-            <MessageBubble
+            <div
               key={msg.id}
-              message={msg}
-              isOwn={isOwn}
-              isAdmin={isAdmin}
-              isDirectRoom={Boolean(room?.isDirect)}
-              isSelected={selectedMessage?.id === msg.id}
-              onToggleSelect={handleToggleSelect}
-              onReply={handleReplyMessage}
-              onEdit={handleStartEdit}
-              onDelete={onDeleteMessage}
-              onStartDirectMessage={onStartDirectMessage}
-              onKickUser={onKickUser}
-            />
+              ref={(el) => {
+                if (el) messageRefsMap.current[msg.id] = el;
+                else delete messageRefsMap.current[msg.id];
+              }}
+            >
+              <MessageBubble
+                message={msg}
+                isOwn={isOwn}
+                currentUsername={currentUsername}
+                isAdmin={isAdmin}
+                isDirectRoom={Boolean(room?.isDirect)}
+                isSelected={selectedMessage?.id === msg.id}
+                searchQuery={normalizedSearchQuery ? searchQuery.trim() : ''}
+                isActiveSearchMatch={Boolean(normalizedSearchQuery && activeSearchMatchId === msg.id)}
+                onPreviewImage={(img) => setPreviewImage(img)}
+                onToggleSelect={handleToggleSelect}
+                onReply={handleReplyMessage}
+                onEdit={handleStartEdit}
+                onDelete={onDeleteMessage}
+                onStartDirectMessage={onStartDirectMessage}
+                onKickUser={onKickUser}
+              />
+            </div>
           );
         })}
 
@@ -765,7 +1241,83 @@ export default function ChatArea({
       />
 
       {/* Message Composer Input Area */}
-      <div className="p-2 sm:p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-white dark:bg-tg-dark-sidebar border-t border-gray-200 dark:border-tg-dark-border z-20 shrink-0">
+      <div className="p-2 sm:p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-white dark:bg-tg-dark-sidebar border-t border-gray-200 dark:border-tg-dark-border z-20 shrink-0 relative">
+        {/* @mention Autocomplete Popup */}
+        {mentionState && mentionCandidates.length > 0 && (
+          <div className="max-w-4xl mx-auto mb-2 bg-white dark:bg-tg-dark-panel border border-gray-200 dark:border-gray-700 rounded-2xl shadow-xl overflow-hidden animate-fade-in">
+            <div className="px-3 py-1 bg-gray-50 dark:bg-tg-dark-sidebar border-b border-gray-100 dark:border-gray-800 text-[10px] font-bold text-gray-500 dark:text-gray-400">
+              Mention Member (Tab or Enter to insert)
+            </div>
+            <div className="max-h-44 overflow-y-auto divide-y divide-gray-100 dark:divide-gray-800/70">
+              {mentionCandidates.map((u, idx) => {
+                const isActive = idx === Math.min(mentionCursor, mentionCandidates.length - 1);
+                return (
+                  <button
+                    key={u.socketId || u.username}
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      applyMentionCandidate(u.username);
+                    }}
+                    className={`w-full px-3 py-2 flex items-center gap-2.5 text-left text-xs transition-colors ${
+                      isActive
+                        ? 'bg-tg-blue/15 text-tg-blue'
+                        : 'hover:bg-gray-50 dark:hover:bg-gray-800/60 text-gray-800 dark:text-gray-200'
+                    }`}
+                  >
+                    <div
+                      className={`w-6 h-6 rounded-lg bg-gradient-to-tr ${getAvatarGradient(u.username)} flex items-center justify-center text-[10px] font-bold text-white shrink-0`}
+                    >
+                      {getInitials(u.username)}
+                    </div>
+                    <span className="font-bold truncate" style={{ color: getUsernameColor(u.username) }}>
+                      @{u.username}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Inline Compressed E2EE Image Preview Strip */}
+        {(pendingImages.length > 0 || compressingImages) && !editingMessage && (
+          <div className="max-w-4xl mx-auto mb-2 p-2 bg-gray-50 dark:bg-tg-dark-panel rounded-2xl border border-gray-200 dark:border-gray-700/80 flex items-center gap-2 overflow-x-auto scrollbar-thin animate-fade-in">
+            {pendingImages.map((img) => (
+              <div key={img.id} className="relative group shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setPreviewImage(img.dataUrl)}
+                  className="block rounded-xl overflow-hidden border border-gray-200 dark:border-gray-700 w-16 h-16 bg-black/10"
+                  title="Preview compressed image"
+                >
+                  <img
+                    src={img.dataUrl}
+                    alt={img.name || 'Attachment'}
+                    className="w-full h-full object-cover"
+                  />
+                </button>
+                <span className="block text-[9px] text-center text-gray-500 dark:text-gray-400 font-mono mt-0.5">
+                  {formatCompactBytes(img.bytes)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPendingImages((prev) => prev.filter((item) => item.id !== img.id))}
+                  className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-500 hover:bg-rose-600 text-white flex items-center justify-center shadow-md"
+                  title="Remove image"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            ))}
+            {compressingImages && (
+              <div className="px-3 py-2 text-[11px] text-tg-blue font-semibold shrink-0">
+                Compressing for E2EE...
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Reply preview bar */}
         {replyingTo && (
           <div className="flex items-center justify-between bg-gray-100 dark:bg-tg-dark-panel rounded-xl px-3 py-1.5 sm:px-3.5 sm:py-2 mb-2 border-l-4 border-tg-blue animate-fade-in max-w-4xl mx-auto shadow-sm">
@@ -825,13 +1377,13 @@ export default function ChatArea({
           </div>
         )}
 
-        <div className="flex items-end gap-1.5 sm:gap-2 max-w-4xl mx-auto">
+        <div className="flex items-end gap-1 sm:gap-2 max-w-4xl mx-auto">
           {/* P2P File Attachment Trigger (Max 1 GB - Zero Server Storage) */}
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
             disabled={Boolean(isUserBlocked)}
-            className="p-2.5 min-w-[42px] min-h-[42px] rounded-xl text-gray-500 hover:text-tg-blue dark:text-gray-400 dark:hover:text-tg-blue hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors shrink-0 flex items-center justify-center active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="p-2.5 min-w-[40px] min-h-[40px] rounded-xl text-gray-500 hover:text-tg-blue dark:text-gray-400 dark:hover:text-tg-blue hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors shrink-0 flex items-center justify-center active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
             title="Send File via P2P (Max 1 GB • Direct WebRTC • Zero Server Storage)"
           >
             <Paperclip className="w-5 h-5" />
@@ -843,11 +1395,30 @@ export default function ChatArea({
             className="hidden"
           />
 
+          {/* Quick Inline Compressed Image Attachment */}
+          <button
+            type="button"
+            onClick={() => imageInputRef.current?.click()}
+            disabled={Boolean(isUserBlocked) || Boolean(editingMessage) || pendingImages.length >= MAX_INLINE_IMAGES_PER_MSG}
+            className="p-2.5 min-w-[40px] min-h-[40px] rounded-xl text-gray-500 hover:text-tg-blue dark:text-gray-400 dark:hover:text-tg-blue hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors shrink-0 flex items-center justify-center active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+            title="Attach Inline E2EE Image (or Paste Ctrl+V / Drop)"
+          >
+            <Image className="w-5 h-5" />
+          </button>
+          <input
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            multiple
+            ref={imageInputRef}
+            onChange={handleImageFilesSelected}
+            className="hidden"
+          />
+
           {/* Emoji Trigger */}
           <button
             type="button"
             onClick={() => setShowEmojiPicker(!showEmojiPicker)}
-            className={`p-2.5 min-w-[42px] min-h-[42px] rounded-xl transition-colors shrink-0 flex items-center justify-center active:scale-95 ${
+            className={`p-2.5 min-w-[40px] min-h-[40px] rounded-xl transition-colors shrink-0 flex items-center justify-center active:scale-95 ${
               showEmojiPicker
                 ? 'bg-tg-blue text-white'
                 : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800'
@@ -871,8 +1442,19 @@ export default function ChatArea({
               maxLength={2000}
               onChange={handleInputChange}
               onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
+              onClick={(e) => updateMentionDetector(e.target.value, e.target.selectionStart)}
+              onKeyUp={(e) => {
+                if (!['ArrowUp', 'ArrowDown', 'Enter', 'Tab', 'Escape'].includes(e.key)) {
+                  updateMentionDetector(e.target.value, e.target.selectionStart);
+                }
+              }}
               disabled={Boolean(isUserBlocked)}
-              placeholder={isUserBlocked ? "You have blocked this user." : "Write a message (max 2000 chars)..."}
+              placeholder={
+                isUserBlocked
+                  ? 'You have blocked this user.'
+                  : 'Write a message, @mention, markdown, or paste an image...'
+              }
               className="w-full bg-transparent text-base sm:text-sm text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none resize-none max-h-32 scrollbar-none leading-normal disabled:opacity-50 disabled:cursor-not-allowed"
             />
             {inputText.length > 50 && (
@@ -886,9 +1468,17 @@ export default function ChatArea({
           <button
             type="button"
             onClick={handleSend}
-            disabled={!inputText.trim() || Boolean(isUserBlocked) || spamCooldownSeconds > 0}
+            disabled={
+              !(inputText.trim() || (!editingMessage && pendingImages.length > 0)) ||
+              Boolean(isUserBlocked) ||
+              spamCooldownSeconds > 0 ||
+              compressingImages
+            }
             className={`p-2.5 min-w-[42px] min-h-[42px] rounded-xl transition-all shrink-0 flex items-center justify-center ${
-              inputText.trim() && !isUserBlocked && spamCooldownSeconds === 0
+              (inputText.trim() || (!editingMessage && pendingImages.length > 0)) &&
+              !isUserBlocked &&
+              spamCooldownSeconds === 0 &&
+              !compressingImages
                 ? 'bg-tg-blue hover:bg-tg-blue-hover text-white shadow-md active:scale-95'
                 : 'bg-gray-200 dark:bg-tg-dark-panel text-gray-400 dark:text-gray-600 cursor-not-allowed'
             }`}
@@ -898,6 +1488,12 @@ export default function ChatArea({
           </button>
         </div>
       </div>
+
+      {/* Inline E2EE Image Lightbox Modal */}
+      <ImageLightboxModal
+        image={previewImage}
+        onClose={() => setPreviewImage(null)}
+      />
 
       {/* File Transfer Scope Modal */}
       <FileTransferModal
@@ -940,6 +1536,7 @@ export default function ChatArea({
         onKickUser={onKickUser}
         emitWithAck={emitWithAck}
         addToast={addToast}
+        serverIdentityStatus={serverIdentityStatus}
       />
     </div>
   );

@@ -60,6 +60,34 @@ const MAX_ADMIN_LOGS = 200;
 // Dedicated ephemeral 256-bit AES-GCM Key for In-Memory Log Encryption at Rest
 const LOG_ENCRYPTION_KEY = crypto.randomBytes(32);
 
+// Ephemeral RSA-2048 Server Identity Keypair in RAM (rotated every 24h when idle, never saved to disk)
+let ephemeralServerIdentity = null;
+const SERVER_IDENTITY_TTL_MS = 24 * 60 * 60 * 1000;
+
+function getEphemeralServerIdentity() {
+  const now = Date.now();
+  if (
+    !ephemeralServerIdentity ||
+    (now - ephemeralServerIdentity.createdAt >= SERVER_IDENTITY_TTL_MS && roomManager.userSessions.size === 0)
+  ) {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'der' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+    });
+    const spkiBase64 = publicKey.toString('base64');
+    const fingerprintHex = crypto.createHash('sha256').update(publicKey).digest('hex').slice(0, 32).toUpperCase();
+    const fingerprint = fingerprintHex.match(/.{1,4}/g).join('-');
+    ephemeralServerIdentity = {
+      spkiBase64,
+      privateKeyPem: privateKey,
+      fingerprint,
+      createdAt: now
+    };
+  }
+  return ephemeralServerIdentity;
+}
+
 function encryptLogPayload(payload) {
   const iv = crypto.randomBytes(12); // 96-bit CSPRNG GCM nonce
   const cipher = crypto.createCipheriv('aes-256-gcm', LOG_ENCRYPTION_KEY, iv);
@@ -584,7 +612,7 @@ io.on('connection', (socket) => {
   socket.emit('public-rooms-updated', roomManager.getPublicRooms());
 
   // Set Username with Puzzle Captcha Gatekeeper
-  socket.on('set-username', ({ username, verificationToken, sessionToken }, callback) => {
+  socket.on('set-username', ({ username, verificationToken, sessionToken, ecdhPubKey }, callback) => {
     const session = roomManager.getUserSession(socket.id);
     const isAlreadyVerified = session && session.isCaptchaVerified;
     const isValidToken =
@@ -605,10 +633,45 @@ io.on('connection', (socket) => {
       session.isCaptchaVerified = true;
     }
 
-    const result = roomManager.setUsername(socket.id, username);
+    const result = roomManager.setUsername(socket.id, username, ecdhPubKey);
     if (typeof callback === 'function') {
       callback(result);
     }
+  });
+
+  // Challenge-Response Ephemeral Server RSA-2048 Identity Proof (Anti-MITM)
+  socket.on('server-identity-challenge', ({ nonce } = {}, callback) => {
+    if (typeof callback !== 'function') return;
+    if (!nonce || typeof nonce !== 'string' || nonce.length > 128) {
+      return callback({ error: 'INVALID_NONCE', message: 'Valid challenge nonce required.' });
+    }
+    try {
+      const idPair = getEphemeralServerIdentity();
+      const message = `astra-server-id|${nonce}|${idPair.createdAt}`;
+      const signer = crypto.createSign('RSA-SHA256');
+      signer.update(message);
+      signer.end();
+      const signatureBase64 = signer.sign(idPair.privateKeyPem).toString('base64');
+      callback({
+        success: true,
+        spkiBase64: idPair.spkiBase64,
+        fingerprint: idPair.fingerprint,
+        createdAt: idPair.createdAt,
+        signatureBase64
+      });
+    } catch (e) {
+      callback({ error: 'IDENTITY_FAILED', message: 'Could not sign server identity challenge.' });
+    }
+  });
+
+  // Lookup online peer's ephemeral X25519 ECDH public key in RAM for Direct Messages
+  socket.on('get-peer-key', ({ targetUsername, targetSocketId } = {}, callback) => {
+    if (typeof callback !== 'function') return;
+    const found = roomManager.getUserEcdhPublicKey(targetSocketId || targetUsername);
+    if (!found) {
+      return callback({ success: false, ecdhPubKey: null });
+    }
+    callback({ success: true, ...found });
   });
 
   // Activity Heartbeat Ping (keeps 30-min server session alive only while user is active)

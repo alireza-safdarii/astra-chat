@@ -11,10 +11,12 @@ import {
   Trash2,
   RefreshCw,
   AlertCircle,
-  Sparkles
+  Sparkles,
+  QrCode
 } from 'lucide-react';
 import { copyToClipboard } from '../utils/helpers';
 import { buildInviteLink } from '../crypto/cryptoManager';
+import QrCodeBox from './QrCodeBox';
 
 export default function InviteManagerModal({
   isOpen,
@@ -30,6 +32,8 @@ export default function InviteManagerModal({
   const [generating, setGenerating] = useState(false);
   const [copiedToken, setCopiedToken] = useState(null);
   const [latestLink, setLatestLink] = useState('');
+  const [showLatestQr, setShowLatestQr] = useState(false);
+  const [activeRowQrToken, setActiveRowQrToken] = useState(null);
 
   const roomId = room?.id;
 
@@ -202,13 +206,23 @@ export default function InviteManagerModal({
                 <Check className="w-4 h-4" />
                 <span>New Single-Use Link Ready:</span>
               </span>
-              <button
-                onClick={() => handleCopyExisting(latestLink.split('invite=')[1])}
-                className="text-tg-blue hover:underline flex items-center gap-1"
-              >
-                <Copy className="w-3.5 h-3.5" />
-                <span>Copy Again</span>
-              </button>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowLatestQr((prev) => !prev)}
+                  className="text-gray-700 dark:text-gray-200 hover:text-tg-blue flex items-center gap-1"
+                >
+                  <QrCode className="w-3.5 h-3.5" />
+                  <span>{showLatestQr ? 'Hide QR' : 'QR'}</span>
+                </button>
+                <button
+                  onClick={() => handleCopyExisting(latestLink.split('invite=')[1])}
+                  className="text-tg-blue hover:underline flex items-center gap-1"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copy Again</span>
+                </button>
+              </div>
             </div>
             <input
               type="text"
@@ -218,6 +232,15 @@ export default function InviteManagerModal({
               onClick={(e) => e.target.select()}
               className="w-full bg-white dark:bg-tg-dark-panel border border-emerald-500/30 rounded-xl px-2.5 py-1.5 text-xs text-gray-800 dark:text-gray-200 font-mono select-all focus:outline-none"
             />
+            {showLatestQr && (
+              <div className="mt-3 flex justify-center">
+                <QrCodeBox
+                  url={latestLink}
+                  label="One-Time Invite QR Code"
+                  size={160}
+                />
+              </div>
+            )}
           </div>
         )}
 
@@ -284,6 +307,18 @@ export default function InviteManagerModal({
                     {!isUsed && !isRevoked && isAdmin && (
                       <div className="flex items-center gap-1.5">
                         <button
+                          type="button"
+                          onClick={() => setActiveRowQrToken((curr) => (curr === inv.token ? null : inv.token))}
+                          className={`p-1.5 rounded-lg border transition-all active:scale-95 ${
+                            activeRowQrToken === inv.token
+                              ? 'bg-tg-blue/15 border-tg-blue/30 text-tg-blue'
+                              : 'bg-white dark:bg-tg-dark-sidebar border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:text-tg-blue'
+                          }`}
+                          title="Show QR Code"
+                        >
+                          <QrCode className="w-3.5 h-3.5" />
+                        </button>
+                        <button
                           onClick={() => handleCopyExisting(inv.token)}
                           className="px-2 py-1 rounded-lg text-[11px] font-semibold bg-white dark:bg-tg-dark-sidebar border border-gray-200 dark:border-gray-700 text-tg-blue hover:bg-gray-50 dark:hover:bg-gray-800 flex items-center gap-1 transition-all active:scale-95"
                           title="Copy Link"
@@ -310,6 +345,16 @@ export default function InviteManagerModal({
                       </div>
                     )}
                   </div>
+
+                  {activeRowQrToken === inv.token && !isUsed && !isRevoked && (
+                    <div className="my-2 flex justify-center">
+                      <QrCodeBox
+                        url={buildInviteLink(roomId, base64Key, inv.token)}
+                        label={`1-Use Invite #${inv.token.slice(0, 8)}`}
+                        size={148}
+                      />
+                    </div>
+                  )}
 
                   {/* Audit Details */}
                   <div className="text-[11px] text-gray-500 dark:text-gray-400 space-y-0.5">

@@ -6,6 +6,13 @@ import {
   safeGetUserMedia,
   safeGetDisplayMedia
 } from '../webrtc/webrtcConfig';
+import { getRoomKey, deriveMediaFrameKeyBytes } from '../crypto/cryptoManager';
+import {
+  isEncodedTransformSupported,
+  createMediaE2EEController,
+  setupSenderTransform,
+  setupReceiverTransform
+} from '../webrtc/e2eeMediaTransform';
 
 export function useWebRTC(socket, emitWithAck) {
   const [isInCall, setIsInCall] = useState(false);
@@ -16,6 +23,7 @@ export function useWebRTC(socket, emitWithAck) {
   const [isVideoOn, setIsVideoOn] = useState(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [isSpeakingSelf, setIsSpeakingSelf] = useState(false);
+  const [isMediaE2EEActive, setIsMediaE2EEActive] = useState(false);
   const [devices, setDevices] = useState({ audioInputs: [], videoInputs: [] });
   const [selectedAudioDevice, setSelectedAudioDevice] = useState('');
   const [selectedVideoDevice, setSelectedVideoDevice] = useState('');
@@ -26,6 +34,7 @@ export function useWebRTC(socket, emitWithAck) {
   const callRoomIdRef = useRef(null);
   const remotePeersRef = useRef({});
   const peerConnectionsRef = useRef(new Map()); // socketId -> RTCPeerConnection
+  const mediaControllersRef = useRef(new Map()); // socketId -> ChaCha20 frame transform controller
   const peerStatesRef = useRef(new Map()); // socketId -> { makingOffer, ignoreOffer, isPolite }
   const pendingCandidatesRef = useRef(new Map()); // socketId -> candidate[]
   const remoteStreamsRef = useRef(new Map()); // socketId -> MediaStream
@@ -229,8 +238,26 @@ export function useWebRTC(socket, emitWithAck) {
         isPolite
       });
 
-      const pc = new RTCPeerConnection(RTC_CONFIGURATION);
+      const supportsEncoded = isEncodedTransformSupported();
+      const rtcConfig = supportsEncoded
+        ? { ...RTC_CONFIGURATION, encodedInsertableStreams: true }
+        : RTC_CONFIGURATION;
+
+      const pc = new RTCPeerConnection(rtcConfig);
       peerConnectionsRef.current.set(peerSocketId, pc);
+
+      const mediaCtrl = createMediaE2EEController();
+      mediaControllersRef.current.set(peerSocketId, mediaCtrl);
+      const rKey = getRoomKey(roomId);
+      if (rKey) {
+        deriveMediaFrameKeyBytes(rKey)
+          .then((keyBytes) => {
+            if (keyBytes) {
+              mediaCtrl.keyBytes = keyBytes;
+            }
+          })
+          .catch(() => {});
+      }
 
       // Add local audio track
       if (localStreamRef.current && localStreamRef.current.getAudioTracks().length > 0) {
@@ -251,6 +278,14 @@ export function useWebRTC(socket, emitWithAck) {
         pc.addTransceiver('video', { direction: 'sendrecv' });
       }
 
+      if (supportsEncoded) {
+        try {
+          pc.getSenders().forEach((sender) => {
+            setupSenderTransform(sender, mediaCtrl, sender.track?.kind || 'audio');
+          });
+        } catch (e) {}
+      }
+
       // Emit ICE Candidates to remote peer via socket
       pc.onicecandidate = (event) => {
         if (event.candidate && socket) {
@@ -268,6 +303,13 @@ export function useWebRTC(socket, emitWithAck) {
       // Handle remote tracks received
       pc.ontrack = (event) => {
         console.log(`[WebRTC] ontrack (${event.track.kind}) from ${peerSocketId}`);
+
+        if (isEncodedTransformSupported() && event.receiver) {
+          const ctrl = mediaControllersRef.current.get(peerSocketId);
+          if (ctrl) {
+            setupReceiverTransform(event.receiver, ctrl, event.track.kind);
+          }
+        }
 
         let peerStream = remoteStreamsRef.current.get(peerSocketId);
         if (!peerStream) {
@@ -419,7 +461,8 @@ export function useWebRTC(socket, emitWithAck) {
               targetSocketId,
               signalData: {
                 type: 'offer',
-                sdp: pc.localDescription.sdp
+                sdp: pc.localDescription.sdp,
+                mediaE2EE: isEncodedTransformSupported()
               }
             });
           }
@@ -469,6 +512,9 @@ export function useWebRTC(socket, emitWithAck) {
     }
     pendingCandidatesRef.current.delete(peerSocketId);
     remoteStreamsRef.current.delete(peerSocketId);
+    mediaControllersRef.current.delete(peerSocketId);
+    const anyMediaE2EE = Array.from(mediaControllersRef.current.values()).some((c) => c.encryptEnabled && c.keyBytes);
+    setIsMediaE2EEActive(anyMediaE2EE);
 
     setRemotePeers((prev) => {
       const copy = { ...prev };
@@ -632,6 +678,8 @@ export function useWebRTC(socket, emitWithAck) {
       try { pc.close(); } catch (e) {}
     });
     peerConnectionsRef.current.clear();
+    mediaControllersRef.current.clear();
+    setIsMediaE2EEActive(false);
     peerStatesRef.current.clear();
     pendingCandidatesRef.current.clear();
     remoteStreamsRef.current.clear();
@@ -698,7 +746,8 @@ export function useWebRTC(socket, emitWithAck) {
                 targetSocketId: peerSocketId,
                 signalData: {
                   type: 'offer',
-                  sdp: pc.localDescription.sdp
+                  sdp: pc.localDescription.sdp,
+                  mediaE2EE: isEncodedTransformSupported()
                 }
               });
             }
@@ -970,6 +1019,19 @@ export function useWebRTC(socket, emitWithAck) {
         }
 
         try {
+          const ctrl = mediaControllersRef.current.get(senderSocketId);
+          if (ctrl && signalData.mediaE2EE === true && isEncodedTransformSupported()) {
+            const rKey = getRoomKey(roomId);
+            if (rKey && !ctrl.keyBytes) {
+              const keyBytes = await deriveMediaFrameKeyBytes(rKey);
+              if (keyBytes) ctrl.keyBytes = keyBytes;
+            }
+            if (ctrl.keyBytes) {
+              ctrl.encryptEnabled = true;
+              setIsMediaE2EEActive(true);
+            }
+          }
+
           await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: sdpString }));
           await applyPendingIceCandidates(senderSocketId, pc);
 
@@ -981,7 +1043,8 @@ export function useWebRTC(socket, emitWithAck) {
             targetSocketId: senderSocketId,
             signalData: {
               type: 'answer',
-              sdp: pc.localDescription.sdp
+              sdp: pc.localDescription.sdp,
+              mediaE2EE: isEncodedTransformSupported()
             }
           });
         } catch (err) {
@@ -990,6 +1053,18 @@ export function useWebRTC(socket, emitWithAck) {
       } else if (signalType === 'answer') {
         if (pc && pc.signalingState === 'have-local-offer') {
           try {
+            const ctrl = mediaControllersRef.current.get(senderSocketId);
+            if (ctrl && signalData.mediaE2EE === true && isEncodedTransformSupported()) {
+              const rKey = getRoomKey(roomId);
+              if (rKey && !ctrl.keyBytes) {
+                const keyBytes = await deriveMediaFrameKeyBytes(rKey);
+                if (keyBytes) ctrl.keyBytes = keyBytes;
+              }
+              if (ctrl.keyBytes) {
+                ctrl.encryptEnabled = true;
+                setIsMediaE2EEActive(true);
+              }
+            }
             await pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: sdpString }));
             await applyPendingIceCandidates(senderSocketId, pc);
           } catch (err) {
@@ -1111,6 +1186,7 @@ export function useWebRTC(socket, emitWithAck) {
     isVideoOn,
     isScreenSharing,
     isSpeakingSelf,
+    isMediaE2EEActive,
     devices,
     selectedAudioDevice,
     selectedVideoDevice,

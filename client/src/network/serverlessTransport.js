@@ -74,6 +74,7 @@ export class ServerlessSignalingTransport {
     this.ws = null;
     this.id = `peer_${Math.random().toString(36).substring(2, 9)}_${Date.now().toString(36)}`;
     this.username = 'Anonymous';
+    this.ecdhPubKey = null;
     this.connected = false;
     this.manuallyDisconnected = false;
     this.reconnectTimer = null;
@@ -506,14 +507,16 @@ export class ServerlessSignalingTransport {
           if (room) {
             room.peers.set(data.user.socketId, {
               username: data.user.username,
+              ecdhPubKey: data.user.ecdhPubKey || null,
               isHost: Boolean(data.user.isHost),
               lastSeen: Date.now()
             });
             const usersList = [
-              { socketId: this.id, username: this.username, isHost: room.roomData.hostId === this.id, isAdmin: room.roomData.hostId === this.id },
+              { socketId: this.id, username: this.username, ecdhPubKey: this.ecdhPubKey, isHost: room.roomData.hostId === this.id, isAdmin: room.roomData.hostId === this.id },
               ...Array.from(room.peers.entries()).map(([sid, p]) => ({
                 socketId: sid,
                 username: p.username,
+                ecdhPubKey: p.ecdhPubKey || null,
                 isHost: p.isHost,
                 isAdmin: p.isHost
               }))
@@ -574,6 +577,7 @@ export class ServerlessSignalingTransport {
             if (room) {
               room.peers.set(data.user.socketId, {
                 username: data.user.username,
+                ecdhPubKey: data.user.ecdhPubKey || null,
                 isHost: Boolean(data.user.isHost),
                 lastSeen: Date.now()
               });
@@ -585,14 +589,16 @@ export class ServerlessSignalingTransport {
                 user: {
                   socketId: this.id,
                   username: this.username,
+                  ecdhPubKey: this.ecdhPubKey,
                   isHost: room.roomData.hostId === this.id
                 }
               });
               const usersList = [
-                { socketId: this.id, username: this.username, isHost: room.roomData.hostId === this.id, isAdmin: room.roomData.hostId === this.id },
+                { socketId: this.id, username: this.username, ecdhPubKey: this.ecdhPubKey, isHost: room.roomData.hostId === this.id, isAdmin: room.roomData.hostId === this.id },
                 ...Array.from(room.peers.entries()).map(([sid, p]) => ({
                   socketId: sid,
                   username: p.username,
+                  ecdhPubKey: p.ecdhPubKey || null,
                   isHost: p.isHost,
                   isAdmin: p.isHost
                 }))
@@ -726,17 +732,20 @@ export class ServerlessSignalingTransport {
           const peer = room.peers.get(data.socketId);
           if (peer) {
             peer.lastSeen = Date.now();
+            if (data.ecdhPubKey) peer.ecdhPubKey = data.ecdhPubKey;
           } else {
             room.peers.set(data.socketId, {
               username: data.username,
+              ecdhPubKey: data.ecdhPubKey || null,
               isHost: false,
               lastSeen: Date.now()
             });
             this.emitLocal('user-joined', {
-              user: { socketId: data.socketId, username: data.username },
+              user: { socketId: data.socketId, username: data.username, ecdhPubKey: data.ecdhPubKey || null },
               roomMembers: Array.from(room.peers.entries()).map(([sid, p]) => ({
                 socketId: sid,
                 username: p.username,
+                ecdhPubKey: p.ecdhPubKey || null,
                 isHost: p.isHost
               }))
             });
@@ -784,6 +793,7 @@ export class ServerlessSignalingTransport {
         this.knownOnlineUsers.set(data.socketId, {
           socketId: data.socketId,
           username: data.username,
+          ecdhPubKey: data.ecdhPubKey || existing?.ecdhPubKey || null,
           rooms: Array.isArray(data.rooms) ? data.rooms : [],
           remoteLastSeen: remoteTs || now,
           lastSeen: isFreshHeartbeat ? now : existing.lastSeen
@@ -841,6 +851,7 @@ export class ServerlessSignalingTransport {
     const payload = {
       socketId: this.id,
       username: this.username,
+      ecdhPubKey: this.ecdhPubKey || null,
       rooms: Array.from(this.activeRooms.keys()),
       remoteLastSeen: now,
       lastSeen: now
@@ -880,10 +891,11 @@ export class ServerlessSignalingTransport {
       }
 
       for (const [roomId, room] of this.activeRooms.entries()) {
-        // Send heartbeat with live call membership status
+        // Send heartbeat with live call membership status & ephemeral X25519 key
         this.publish(`astra/room/${roomId}/heartbeat`, {
           socketId: this.id,
           username: this.username,
+          ecdhPubKey: this.ecdhPubKey || null,
           inCall: this.currentCallRoomId === roomId
         });
 
@@ -986,14 +998,42 @@ export class ServerlessSignalingTransport {
   async handleEmit(event, data = {}) {
     if (event === 'set-username') {
       const nextName = (data.username || '').trim();
+      if (data.ecdhPubKey && typeof data.ecdhPubKey === 'string') {
+        this.ecdhPubKey = data.ecdhPubKey;
+      }
       if (!nextName || nextName === 'Anonymous') {
         this.username = 'Anonymous';
+        this.ecdhPubKey = null;
         this.clearOnlinePresence();
       } else {
         this.username = nextName;
         this.announceOnlinePresence();
       }
-      return { success: true, username: this.username };
+      return { success: true, username: this.username, ecdhPubKey: this.ecdhPubKey };
+    }
+
+    if (event === 'get-peer-key') {
+      const targetId = data?.targetSocketId;
+      const targetLower = (data?.targetUsername || '').trim().toLowerCase();
+      if (targetId && this.knownOnlineUsers.has(targetId)) {
+        const u = this.knownOnlineUsers.get(targetId);
+        if (u?.ecdhPubKey) {
+          return { success: true, socketId: u.socketId, username: u.username, ecdhPubKey: u.ecdhPubKey };
+        }
+      }
+      for (const u of this.knownOnlineUsers.values()) {
+        if (u?.username && u.username.trim().toLowerCase() === targetLower && u.ecdhPubKey) {
+          return { success: true, socketId: u.socketId, username: u.username, ecdhPubKey: u.ecdhPubKey };
+        }
+      }
+      for (const r of this.activeRooms.values()) {
+        for (const [sid, p] of r.peers.entries()) {
+          if (p?.username && p.username.trim().toLowerCase() === targetLower && p.ecdhPubKey) {
+            return { success: true, socketId: sid, username: p.username, ecdhPubKey: p.ecdhPubKey };
+          }
+        }
+      }
+      return { success: false, ecdhPubKey: null };
     }
 
     if (event === 'logout-session') {
@@ -1028,8 +1068,8 @@ export class ServerlessSignalingTransport {
         userCount: 1,
         hostId: this.id,
         createdAt: Date.now(),
-        users: [{ socketId: this.id, username: this.username, isAdmin: true, isHost: true }],
-        members: [{ socketId: this.id, username: this.username, isAdmin: true, isHost: true }]
+        users: [{ socketId: this.id, username: this.username, ecdhPubKey: this.ecdhPubKey, isAdmin: true, isHost: true }],
+        members: [{ socketId: this.id, username: this.username, ecdhPubKey: this.ecdhPubKey, isAdmin: true, isHost: true }]
       };
 
       const peersMap = new Map();
@@ -1041,7 +1081,7 @@ export class ServerlessSignalingTransport {
       // Announce join
       this.publish(`astra/room/${roomId}/presence`, {
         type: 'user-joined',
-        user: { socketId: this.id, username: this.username, isHost: true, isAdmin: true }
+        user: { socketId: this.id, username: this.username, ecdhPubKey: this.ecdhPubKey, isHost: true, isAdmin: true }
       });
 
       if (isPublic) {
@@ -1049,7 +1089,7 @@ export class ServerlessSignalingTransport {
       }
 
       this.announceOnlinePresence();
-      const creatorUser = { socketId: this.id, username: this.username, isAdmin: true, isHost: true };
+      const creatorUser = { socketId: this.id, username: this.username, ecdhPubKey: this.ecdhPubKey, isAdmin: true, isHost: true };
       return { success: true, room, user: creatorUser };
     }
 
@@ -1092,16 +1132,17 @@ export class ServerlessSignalingTransport {
       // Announce join to peers in this room
       this.publish(`astra/room/${roomId}/presence`, {
         type: 'user-joined',
-        user: { socketId: this.id, username: this.username, isHost: false }
+        user: { socketId: this.id, username: this.username, ecdhPubKey: this.ecdhPubKey, isHost: false }
       });
 
       this.announceOnlinePresence();
 
       const userList = [
-        { socketId: this.id, username: this.username, isHost: room.hostId === this.id, isAdmin: room.hostId === this.id },
+        { socketId: this.id, username: this.username, ecdhPubKey: this.ecdhPubKey, isHost: room.hostId === this.id, isAdmin: room.hostId === this.id },
         ...Array.from(this.activeRooms.get(roomId).peers.entries()).map(([sid, p]) => ({
           socketId: sid,
           username: p.username,
+          ecdhPubKey: p.ecdhPubKey || null,
           isHost: p.isHost,
           isAdmin: p.isHost || p.isAdmin
         }))
@@ -1200,6 +1241,9 @@ export class ServerlessSignalingTransport {
         senderSocketId: this.id,
         iv: payload?.iv || iv,
         ciphertext: payload?.ciphertext || encryptedData,
+        ...(payload?.senderEcdhPubKey ? { senderEcdhPubKey: payload.senderEcdhPubKey } : {}),
+        ...(payload?.recipientEcdhPubKey ? { recipientEcdhPubKey: payload.recipientEcdhPubKey } : {}),
+        ...(payload?.cryptoVersion ? { cryptoVersion: payload.cryptoVersion } : {}),
         ephemeralTime: ephemeralTime || 0,
         timestamp: payload?.clientTimestamp || Date.now()
       };

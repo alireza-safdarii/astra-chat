@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="astraGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2481cc"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="#0f172a"/>
+  <path d="M256 64L104 128v116c0 98.5 64.9 190.4 152 212 87.1-21.6 152-113.5 152-212V128L256 64z" fill="url(#astraGrad)"/>
+  <path d="M256 156c-53 0-96 37.6-96 84 0 24.4 12 46.4 31.2 61.7l-9.6 38.3 41.6-20.8c10.4 2.5 21.4 3.8 32.8 3.8 53 0 96-37.6 96-83s-43-84-96-84z" fill="#ffffff"/>
+  <circle cx="222" cy="240" r="10" fill="#2481cc"/>
+  <circle cx="256" cy="240" r="10" fill="#2481cc"/>
+  <circle cx="290" cy="240" r="10" fill="#2481cc"/>
+</svg>

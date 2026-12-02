@@ -15,6 +15,8 @@ import {
   CheckSquare
 } from 'lucide-react';
 import { getUsernameColor, getUsernameStyle, formatTime, getTextDirection, copyToClipboard } from '../utils/helpers';
+import { isSafeImageDataUrl } from '../utils/imageHelper';
+import { RichMessageContent } from '../utils/markdownRenderer';
 
 export default function MessageBubble({
   message,
@@ -22,6 +24,10 @@ export default function MessageBubble({
   isAdmin,
   isDirectRoom,
   isSelected,
+  currentUsername = '',
+  searchQuery = '',
+  isActiveSearchMatch = false,
+  onPreviewImage,
   onToggleSelect,
   onCopy,
   onReply,
@@ -130,6 +136,10 @@ export default function MessageBubble({
         className={`relative max-w-[88%] sm:max-w-[70%] rounded-2xl p-2.5 px-3.5 shadow-sm transition-all cursor-pointer select-text ${
           isSelected ? 'ring-2 ring-tg-blue bg-blue-50 dark:bg-blue-950/40 shadow-md' : ''
         } ${
+          isActiveSearchMatch ? 'ring-2 ring-amber-400 shadow-lg shadow-amber-400/20' : ''
+        } ${
+          message.mentionsMe && !isOwn ? 'ring-1 ring-amber-400/70' : ''
+        } ${
           isOwn
             ? 'bg-tg-dark-bubble-out text-white rounded-br-none border border-blue-500/20'
             : 'bg-white dark:bg-tg-dark-bubble-in text-gray-900 dark:text-gray-100 rounded-bl-none border border-gray-200/80 dark:border-gray-800'
@@ -213,22 +223,63 @@ export default function MessageBubble({
           </div>
         )}
 
-        {/* Message Content */}
-        <div
-          dir={textDir}
-          className={`text-sm leading-relaxed whitespace-pre-wrap break-words select-text ${
-            textDir === 'ltr' ? 'text-left' : 'text-right'
-          }`}
-        >
-          {message.plaintext !== null && message.plaintext !== undefined ? (
-            message.plaintext
-          ) : (
-            <span className="flex items-center gap-1 text-xs text-rose-400 italic">
-              <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-              Unable to decrypt message (invalid or missing key)
-            </span>
-          )}
-        </div>
+        {/* Inline E2EE Images */}
+        {Array.isArray(message.images) && message.images.length > 0 && (
+          <div
+            className={`mb-1.5 grid gap-1.5 ${
+              message.images.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+            }`}
+          >
+            {message.images
+              .filter((img) => img && isSafeImageDataUrl(img.dataUrl))
+              .map((img, idx) => (
+                <button
+                  key={img.id || idx}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onPreviewImage?.(img);
+                  }}
+                  className="group/img relative overflow-hidden rounded-xl border border-black/10 dark:border-white/10 bg-black/20 focus:outline-none"
+                  title="Click to enlarge encrypted image"
+                >
+                  <img
+                    src={img.dataUrl}
+                    alt={img.name || 'Encrypted photo'}
+                    loading="lazy"
+                    className={`w-full object-cover transition-transform duration-200 group-hover/img:scale-[1.02] ${
+                      message.images.length === 1 ? 'max-h-72 rounded-xl' : 'h-32 sm:h-36 rounded-xl'
+                    }`}
+                  />
+                </button>
+              ))}
+          </div>
+        )}
+
+        {/* Message Content (Safe Markdown + Linkify + Syntax-Highlighted Code + @Mentions) */}
+        {(message.plaintext || !Array.isArray(message.images) || message.images.length === 0) && (
+          <div
+            dir={textDir}
+            className={`text-sm leading-relaxed whitespace-pre-wrap break-words select-text ${
+              textDir === 'ltr' ? 'text-left' : 'text-right'
+            }`}
+          >
+            {message.plaintext !== null && message.plaintext !== undefined ? (
+              <RichMessageContent
+                text={message.plaintext}
+                isOwn={isOwn}
+                currentUsername={currentUsername}
+                searchQuery={searchQuery}
+                onMentionClick={onStartDirectMessage}
+              />
+            ) : (
+              <span className="flex items-center gap-1 text-xs text-rose-400 italic">
+                <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                Unable to decrypt message (invalid or missing key)
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Metadata Footer: Timestamp + Status */}
         <div

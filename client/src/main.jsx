@@ -109,6 +109,21 @@ function purgeExpiredSessionAtBoot() {
 
 purgeExpiredSessionAtBoot();
 
+// PWA Service Worker registration (relative path safe for GitHub Pages subpath & Cloudflare root)
+if (typeof window !== 'undefined' && 'serviceWorker' in navigator && window.location.protocol !== 'file:') {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').catch((err) => {
+      console.warn('[PWA] Service Worker registration skipped:', err?.message || err);
+    });
+  });
+
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    window._astraDeferredInstallPrompt = e;
+    window.dispatchEvent(new CustomEvent('astra-pwa-installable'));
+  });
+}
+
 function shouldOpenChatForLocation() {
   const { isAdminRoute, isInviteRoute, isExplicitChat } = getRouteFlags();
   return isAdminRoute || isInviteRoute || isExplicitChat;

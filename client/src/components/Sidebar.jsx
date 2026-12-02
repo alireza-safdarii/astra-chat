@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   MessageSquare,
   Search,
@@ -19,7 +19,8 @@ import {
   Lock,
   BellOff,
   Bell,
-  Send
+  Send,
+  Download
 } from 'lucide-react';
 import { getAvatarGradient, getInitials, getUsernameColor } from '../utils/helpers';
 
@@ -48,6 +49,39 @@ export default function Sidebar({
   const [activeTab, setActiveTab] = useState('all'); // 'all' | 'direct' | 'rooms' | 'explore'
   const [searchQuery, setSearchQuery] = useState('');
   const [joiningRoomId, setJoiningRoomId] = useState(null);
+  const [installPrompt, setInstallPrompt] = useState(() =>
+    typeof window !== 'undefined' ? window._astraDeferredInstallPrompt || null : null
+  );
+
+  useEffect(() => {
+    const syncInstallPrompt = () => {
+      setInstallPrompt(window._astraDeferredInstallPrompt || null);
+    };
+    const handleInstalled = () => {
+      window._astraDeferredInstallPrompt = null;
+      setInstallPrompt(null);
+    };
+    window.addEventListener('astra-pwa-installable', syncInstallPrompt);
+    window.addEventListener('appinstalled', handleInstalled);
+    return () => {
+      window.removeEventListener('astra-pwa-installable', syncInstallPrompt);
+      window.removeEventListener('appinstalled', handleInstalled);
+    };
+  }, []);
+
+  const handleInstallApp = async () => {
+    const promptEvent = installPrompt || window._astraDeferredInstallPrompt;
+    if (!promptEvent || typeof promptEvent.prompt !== 'function') return;
+    try {
+      await promptEvent.prompt();
+      await promptEvent.userChoice;
+    } catch (_) {
+      // Ignore user dismiss errors
+    } finally {
+      window._astraDeferredInstallPrompt = null;
+      setInstallPrompt(null);
+    }
+  };
 
   // Swipe gesture detection between tabs
   const touchStartXRef = useRef(null);
@@ -323,6 +357,17 @@ export default function Sidebar({
 
           {/* Action icons row under username */}
           <div className="flex items-center gap-1">
+            {/* Optional PWA Install Button (only visible when installable) */}
+            {installPrompt && (
+              <button
+                onClick={handleInstallApp}
+                className="p-1 text-tg-blue hover:text-tg-blue-hover rounded-lg hover:bg-tg-blue/10 transition-colors active:scale-95"
+                title="Install Astra Chat App (PWA)"
+              >
+                <Download className="w-3.5 h-3.5" />
+              </button>
+            )}
+
             {/* Sound Toggle */}
             <button
               onClick={onToggleSound}

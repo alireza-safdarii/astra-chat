@@ -28,10 +28,14 @@ import {
   UserCheck,
   RefreshCw,
   Sparkles,
-  Key
+  Key,
+  QrCode,
+  AlertTriangle,
+  Fingerprint
 } from 'lucide-react';
 import { getAvatarGradient, getInitials, getUsernameColor, copyToClipboard } from '../utils/helpers';
 import { buildInviteLink } from '../crypto/cryptoManager';
+import QrCodeBox from './QrCodeBox';
 
 export default function ChatSettingsModal({
   isOpen,
@@ -55,7 +59,8 @@ export default function ChatSettingsModal({
   onDeleteRoom,
   onKickUser,
   emitWithAck,
-  addToast
+  addToast,
+  serverIdentityStatus = null
 }) {
   const [activeTab, setActiveTab] = useState('info'); // 'info' | 'members' | 'invite'
   const [linkCopied, setLinkCopied] = useState(false);
@@ -63,6 +68,8 @@ export default function ChatSettingsModal({
   const [generatingInvite, setGeneratingInvite] = useState(false);
   const [copiedToken, setCopiedToken] = useState(null);
   const [showKey, setShowKey] = useState(false);
+  const [showPublicQr, setShowPublicQr] = useState(false);
+  const [qrToken, setQrToken] = useState(null);
 
   const roomId = room?.id;
 
@@ -88,6 +95,8 @@ export default function ChatSettingsModal({
       setCopiedToken(null);
       setLinkCopied(false);
       setShowKey(false);
+      setShowPublicQr(false);
+      setQrToken(null);
     }
   }, [isOpen, fetchReport]);
 
@@ -267,8 +276,64 @@ export default function ChatSettingsModal({
 
                 <div className="mt-2.5 flex items-center gap-1.5 text-[11px] text-emerald-600 dark:text-emerald-400 font-medium bg-emerald-50 dark:bg-emerald-950/30 px-3 py-1 rounded-xl border border-emerald-500/20">
                   <Lock className="w-3.5 h-3.5 shrink-0" />
-                  <span>AES-256-GCM End-to-End Encrypted</span>
+                  <span>
+                    {room.isDirect && room.keyMode === 'x25519-ecdh'
+                      ? 'X25519 ECDH + AES-256-GCM Encrypted'
+                      : 'AES-256-GCM End-to-End Encrypted'}
+                  </span>
                 </div>
+
+                {/* Cryptographic Fingerprints & Server RSA Identity Status */}
+                {(room.keyFingerprint || room.safetyNumber || serverIdentityStatus) && (
+                  <div className="w-full mt-2.5 space-y-1.5 text-left">
+                    {room.safetyNumber && room.isDirect && (
+                      <div className="p-2.5 rounded-xl bg-white dark:bg-tg-dark-sidebar border border-emerald-500/25">
+                        <div className="flex items-center gap-1.5 text-[10px] font-bold text-emerald-600 dark:text-emerald-400 mb-1">
+                          <Fingerprint className="w-3.5 h-3.5" />
+                          <span>Direct Chat X25519 Safety Number</span>
+                        </div>
+                        <div className="font-mono text-[11px] font-bold text-gray-800 dark:text-gray-100 select-all tracking-wide break-all">
+                          {room.safetyNumber}
+                        </div>
+                      </div>
+                    )}
+
+                    {room.keyFingerprint && (
+                      <div className="p-2.5 rounded-xl bg-white dark:bg-tg-dark-sidebar border border-gray-200 dark:border-gray-800">
+                        <div className="text-[10px] font-semibold text-gray-500 dark:text-gray-400 mb-0.5">
+                          Room Key SHA-256 Fingerprint
+                        </div>
+                        <div className="font-mono text-[11px] text-gray-800 dark:text-gray-200 select-all">
+                          {room.keyFingerprint}
+                        </div>
+                      </div>
+                    )}
+
+                    {serverIdentityStatus?.mitmAlert ? (
+                      <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-500 flex items-start gap-2 text-[11px]">
+                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>Warning: Server ephemeral RSA-2048 identity key changed during this session!</span>
+                      </div>
+                    ) : serverIdentityStatus?.verified ? (
+                      <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[10px]">
+                        <div className="font-bold flex items-center gap-1.5">
+                          <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                          <span>Server Ephemeral RSA-2048 Verified</span>
+                        </div>
+                        {serverIdentityStatus.fingerprint && (
+                          <div className="font-mono opacity-80 mt-0.5 select-all truncate">
+                            TOFU: {serverIdentityStatus.fingerprint}
+                          </div>
+                        )}
+                      </div>
+                    ) : serverIdentityStatus?.mode === 'serverless' ? (
+                      <div className="p-2 rounded-xl bg-tg-blue/10 border border-tg-blue/20 text-tg-blue text-[10px] font-medium flex items-center gap-1.5">
+                        <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                        <span>Serverless Edge Relay • Client-only X25519 &amp; AES-256</span>
+                      </div>
+                    ) : null}
+                  </div>
+                )}
               </div>
 
               {/* Action Rows */}
@@ -501,6 +566,20 @@ export default function ChatSettingsModal({
                     />
                     <button
                       type="button"
+                      onClick={() => setShowPublicQr((prev) => !prev)}
+                      disabled={!inviteLink}
+                      className={`py-2 px-2.5 rounded-xl font-bold text-xs flex items-center gap-1 transition-all active:scale-95 shrink-0 ${
+                        showPublicQr
+                          ? 'bg-tg-blue/15 text-tg-blue border border-tg-blue/30'
+                          : 'bg-gray-200 dark:bg-gray-800 text-gray-700 dark:text-gray-200 hover:bg-gray-300 dark:hover:bg-gray-700'
+                      }`}
+                      title="Toggle offline QR code"
+                    >
+                      <QrCode className="w-3.5 h-3.5" />
+                      <span>QR</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={handleCopyPublicLink}
                       className={`py-2 px-3.5 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all active:scale-95 shrink-0 ${
                         linkCopied
@@ -512,6 +591,16 @@ export default function ChatSettingsModal({
                       <span>{linkCopied ? 'Copied!' : 'Copy'}</span>
                     </button>
                   </div>
+
+                  {showPublicQr && inviteLink && (
+                    <div className="pt-2 flex justify-center">
+                      <QrCodeBox
+                        url={inviteLink}
+                        label="Public Room Invite QR"
+                        size={168}
+                      />
+                    </div>
+                  )}
                 </div>
               ) : isAdmin ? (
                 /* Private Room: Single-Use Invite Generator & Audit Report */
@@ -556,66 +645,95 @@ export default function ChatSettingsModal({
                         <p className="text-xs">No invite links created yet.</p>
                       </div>
                     ) : (
-                      invites.map((inv) => (
-                        <div
-                          key={inv.token}
-                          className="p-2.5 rounded-2xl bg-gray-50 dark:bg-tg-dark-panel border border-gray-200/70 dark:border-gray-800 flex items-center justify-between gap-2 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-mono font-bold text-[11px] text-tg-blue">
-                                #{inv.token.slice(0, 10)}...
-                              </span>
-                              {inv.isUsed ? (
-                                <span className="bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-300 text-[9px] px-1.5 py-0.2 rounded font-medium">
-                                  Used
-                                </span>
-                              ) : inv.isRevoked ? (
-                                <span className="bg-rose-500/15 text-rose-500 text-[9px] px-1.5 py-0.2 rounded font-medium">
-                                  Revoked
-                                </span>
-                              ) : (
-                                <span className="bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[9px] px-1.5 py-0.2 rounded font-bold">
-                                  Active (1-Use)
-                                </span>
-                              )}
+                      invites.map((inv) => {
+                        const rowUrl = !inv.isUsed && !inv.isRevoked ? buildInviteLink(roomId, base64Key, inv.token) : '';
+                        const isQrOpen = qrToken === inv.token && Boolean(rowUrl);
+                        return (
+                          <div
+                            key={inv.token}
+                            className="p-2.5 rounded-2xl bg-gray-50 dark:bg-tg-dark-panel border border-gray-200/70 dark:border-gray-800 text-xs space-y-2"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-mono font-bold text-[11px] text-tg-blue">
+                                    #{inv.token.slice(0, 10)}...
+                                  </span>
+                                  {inv.isUsed ? (
+                                    <span className="bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-300 text-[9px] px-1.5 py-0.2 rounded font-medium">
+                                      Used
+                                    </span>
+                                  ) : inv.isRevoked ? (
+                                    <span className="bg-rose-500/15 text-rose-500 text-[9px] px-1.5 py-0.2 rounded font-medium">
+                                      Revoked
+                                    </span>
+                                  ) : (
+                                    <span className="bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[9px] px-1.5 py-0.2 rounded font-bold">
+                                      Active (1-Use)
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="text-[10px] text-gray-400 mt-0.5">
+                                  {inv.isUsed
+                                    ? `Used by @${inv.usedBy?.username || 'user'}`
+                                    : 'Awaiting recipient'}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1">
+                                {!inv.isUsed && !inv.isRevoked && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => setQrToken((curr) => (curr === inv.token ? null : inv.token))}
+                                      className={`p-1.5 rounded-xl transition-colors ${
+                                        isQrOpen
+                                          ? 'bg-tg-blue/15 text-tg-blue'
+                                          : 'text-gray-500 hover:text-tg-blue hover:bg-gray-200/70 dark:hover:bg-gray-800'
+                                      }`}
+                                      title="Show single-use QR code"
+                                    >
+                                      <QrCode className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      onClick={async () => {
+                                        await copyToClipboard(rowUrl);
+                                        setCopiedToken(inv.token);
+                                        setTimeout(() => setCopiedToken(null), 2500);
+                                        if (addToast) addToast('Invite link copied!', 'success');
+                                      }}
+                                      className="py-1 px-2.5 bg-tg-blue text-white rounded-xl text-[10px] font-bold active:scale-95"
+                                    >
+                                      {copiedToken === inv.token ? 'Copied!' : 'Copy'}
+                                    </button>
+                                  </>
+                                )}
+
+                                {!inv.isRevoked && (
+                                  <button
+                                    onClick={() => handleRevokeInvite(inv.token)}
+                                    className="p-1 text-gray-400 hover:text-rose-500 rounded-lg transition-colors"
+                                    title="Revoke invite"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
                             </div>
 
-                            <div className="text-[10px] text-gray-400 mt-0.5">
-                              {inv.isUsed
-                                ? `Used by @${inv.usedBy?.username || 'user'}`
-                                : 'Awaiting recipient'}
-                            </div>
-                          </div>
-
-                          <div className="flex items-center gap-1">
-                            {!inv.isUsed && !inv.isRevoked && (
-                              <button
-                                onClick={async () => {
-                                  const full = buildInviteLink(roomId, base64Key, inv.token);
-                                  await copyToClipboard(full);
-                                  setCopiedToken(inv.token);
-                                  setTimeout(() => setCopiedToken(null), 2500);
-                                  if (addToast) addToast('Invite link copied!', 'success');
-                                }}
-                                className="py-1 px-2.5 bg-tg-blue text-white rounded-xl text-[10px] font-bold active:scale-95"
-                              >
-                                {copiedToken === inv.token ? 'Copied!' : 'Copy'}
-                              </button>
-                            )}
-
-                            {!inv.isRevoked && (
-                              <button
-                                onClick={() => handleRevokeInvite(inv.token)}
-                                className="p-1 text-gray-400 hover:text-rose-500 rounded-lg transition-colors"
-                                title="Revoke invite"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                            {isQrOpen && (
+                              <div className="pt-1 flex justify-center">
+                                <QrCodeBox
+                                  url={rowUrl}
+                                  label={`1-Use Invite #${inv.token.slice(0, 8)}`}
+                                  size={156}
+                                />
+                              </div>
                             )}
                           </div>
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 </div>

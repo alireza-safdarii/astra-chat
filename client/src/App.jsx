@@ -27,7 +27,14 @@ import {
   encryptMessage,
   decryptMessage,
   deriveKeyFromPassphrase,
-  exportKeyToBase64
+  exportKeyToBase64,
+  getOrCreateSessionEcdhKeyPair,
+  deriveEcdhSharedAesKey,
+  computeKeyFingerprint,
+  computePairSafetyNumber,
+  verifyServerIdentityChallenge,
+  isReplayDetected,
+  recordSeenIV
 } from './crypto/cryptoManager';
 import {
   playNotificationSound,
@@ -35,6 +42,8 @@ import {
   requestNotificationPermission,
   getUsernameColor
 } from './utils/helpers';
+import { isSafeImageDataUrl, MAX_INLINE_IMAGES_PER_MSG } from './utils/imageHelper';
+import { extractMentionedUsernames } from './utils/markdownRenderer';
 
 const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
 const WARNING_THRESHOLD_SECONDS = 5 * 60; // 5 minutes countdown warning (300 seconds)
@@ -137,6 +146,7 @@ export default function App() {
     isVideoOn,
     isScreenSharing,
     isSpeakingSelf,
+    isMediaE2EEActive,
     devices,
     selectedAudioDevice,
     selectedVideoDevice,
@@ -169,6 +179,17 @@ export default function App() {
   const [activeRoomId, setActiveRoomId] = useState(() => initialSessionRef.current.activeId || null);
   const [publicRooms, setPublicRooms] = useState([]);
   const [typingMap, setTypingMap] = useState({}); // { [roomId]: string[] }
+  const [serverIdentityStatus, setServerIdentityStatus] = useState(null);
+  const peerEcdhKeysRef = useRef(new Map()); // usernameLower -> Base64 X25519 pubkey
+
+  const cacheUsersEcdhKeys = useCallback((usersList = []) => {
+    if (!Array.isArray(usersList)) return;
+    for (const u of usersList) {
+      if (u?.username && u?.ecdhPubKey) {
+        peerEcdhKeysRef.current.set(u.username.trim().toLowerCase(), u.ecdhPubKey);
+      }
+    }
+  }, []);
 
   // Modals & Popups
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -620,27 +641,33 @@ export default function App() {
     };
   }, [resetActivity]);
 
-  // Helper to decrypt message payload (handles both string and JSON with replyTo)
+  // Helper to decrypt message payload (handles text, safe E2EE inline images, and replyTo)
   const decryptPayload = async (key, iv, ciphertext) => {
-    if (!key) return { text: null, replyTo: null };
+    if (!key) return { text: null, images: [], replyTo: null };
     try {
       const decrypted = await decryptMessage(key, iv, ciphertext);
-      if (!decrypted) return { text: null, replyTo: null };
+      if (!decrypted) return { text: null, images: [], replyTo: null };
 
       try {
         const parsed = JSON.parse(decrypted);
-        if (parsed && typeof parsed === 'object' && parsed.text !== undefined) {
+        if (parsed && typeof parsed === 'object' && (parsed.text !== undefined || Array.isArray(parsed.images))) {
+          const safeImages = Array.isArray(parsed.images)
+            ? parsed.images
+                .filter((img) => img && isSafeImageDataUrl(img.dataUrl))
+                .slice(0, MAX_INLINE_IMAGES_PER_MSG)
+            : [];
           return {
-            text: parsed.text,
+            text: typeof parsed.text === 'string' ? parsed.text : '',
+            images: safeImages,
             replyTo: parsed.replyTo || null
           };
         }
       } catch (e) {
         // Plain text legacy message
       }
-      return { text: decrypted, replyTo: null };
+      return { text: decrypted, images: [], replyTo: null };
     } catch (err) {
-      return { text: null, replyTo: null };
+      return { text: null, images: [], replyTo: null };
     }
   };
 
@@ -669,10 +696,12 @@ export default function App() {
     if (socket && socket.connected) {
       try {
         const sToken = sessionToken || sessionStorage.getItem('astra_session_token');
+        const ecdhPair = getOrCreateSessionEcdhKeyPair();
         await emitWithAck('set-username', {
           username: newUsername,
           verificationToken,
-          sessionToken: sToken
+          sessionToken: sToken,
+          ecdhPubKey: ecdhPair.publicKeyBase64
         });
       } catch (err) {
         console.error(err);
@@ -745,12 +774,13 @@ export default function App() {
       const decryptedMessages = [];
       if (res.recentMessages && cryptoKey) {
         for (const msg of res.recentMessages) {
-          const { text, replyTo } = await decryptPayload(cryptoKey, msg.iv, msg.ciphertext);
+          const { text, images, replyTo } = await decryptPayload(cryptoKey, msg.iv, msg.ciphertext);
           decryptedMessages.push({
             id: msg.id,
             sender: msg.sender,
             timestamp: msg.timestamp,
             plaintext: text,
+            images,
             replyTo,
             isEdited: Boolean(msg.isEdited),
             editedAt: msg.editedAt,
@@ -760,11 +790,13 @@ export default function App() {
       }
 
       const usersList = res.users || res.room?.users || res.room?.members || [];
+      cacheUsersEcdhKeys(usersList);
+      const roomKeyFingerprint = cryptoKey ? await computeKeyFingerprint(cryptoKey) : null;
 
       setJoinedRooms((prev) => ({
         ...prev,
         [roomId]: {
-          info: res.room,
+          info: { ...res.room, keyFingerprint: roomKeyFingerprint },
           key: cryptoKey,
           base64Key,
           users: usersList,
@@ -865,11 +897,41 @@ export default function App() {
     };
 
     const onConnect = async () => {
+      const ecdhPair = getOrCreateSessionEcdhKeyPair();
+
+      if (!isServerless && !socket?.isServerless) {
+        try {
+          const nonceArr = new Uint8Array(16);
+          if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+            window.crypto.getRandomValues(nonceArr);
+          }
+          const nonceHex = Array.from(nonceArr).map((b) => b.toString(16).padStart(2, '0')).join('') || String(Date.now());
+          const idRes = await emitWithAck('server-identity-challenge', { nonce: nonceHex });
+          if (idRes && idRes.success) {
+            const check = await verifyServerIdentityChallenge(idRes, nonceHex);
+            setServerIdentityStatus({ ...check, isServerless: false });
+            if (check.mitmAlert) {
+              addToast(check.reason, 'error');
+            }
+          }
+        } catch (e) {}
+      } else {
+        setServerIdentityStatus({
+          verified: true,
+          isServerless: true,
+          fingerprint: await computeKeyFingerprint(ecdhPair.publicKeyBytes)
+        });
+      }
+
       const currentU = usernameRef.current;
       if (currentU) {
         try {
           const sToken = sessionStorage.getItem('astra_session_token');
-          await emitWithAck('set-username', { username: currentU, sessionToken: sToken });
+          await emitWithAck('set-username', {
+            username: currentU,
+            sessionToken: sToken,
+            ecdhPubKey: ecdhPair.publicKeyBase64
+          });
         } catch (e) {}
       }
 
@@ -904,6 +966,7 @@ export default function App() {
     };
 
     const onUserJoined = ({ roomId, user, users }) => {
+      cacheUsersEcdhKeys([user, ...(users || [])]);
       setJoinedRooms((prev) => {
         const roomData = prev[roomId];
         if (!roomData) return prev;
@@ -1041,14 +1104,35 @@ export default function App() {
     };
 
     const onNewMessage = async (envelope) => {
-      const { id, roomId, iv, ciphertext, timestamp } = envelope;
+      const { id, roomId, iv, ciphertext, timestamp, senderEcdhPubKey, recipientEcdhPubKey, cryptoVersion } = envelope;
       const sender = typeof envelope.sender === 'object' && envelope.sender !== null
         ? (envelope.sender.username || 'Anonymous')
         : (envelope.sender || 'Anonymous');
 
+      // Cache peer's ephemeral X25519 pubkey if carried on envelope
+      if (sender && senderEcdhPubKey && sender.toLowerCase() !== (usernameRef.current || '').toLowerCase()) {
+        peerEcdhKeysRef.current.set(sender.trim().toLowerCase(), senderEcdhPubKey);
+      }
+
       // Ignore incoming messages from blocked users
       if (blockedUsersRef.current.includes(sender)) {
         return;
+      }
+
+      // Deduplicate identical message ID before Replay Guard
+      const existingRoom = joinedRoomsRef.current[roomId];
+      if (existingRoom?.messages?.some((m) => m.id === id)) {
+        return;
+      }
+
+      // Replay Attack Protection (in-memory IV ring buffer)
+      const replayKey = `${roomId}:${iv}`;
+      if (iv && isReplayDetected(replayKey)) {
+        console.warn(`[Security] Dropped replayed ciphertext IV in room ${roomId}`);
+        return;
+      }
+      if (iv) {
+        recordSeenIV(replayKey);
       }
 
       // Auto-accept incoming direct message room
@@ -1056,10 +1140,24 @@ export default function App() {
         const myName = usernameRef.current;
         if (myName && sender !== myName) {
           try {
-            const sortedPair = [myName.toLowerCase(), sender.toLowerCase()].sort();
-            const dmPassphrase = `astra-dm-e2ee-${sortedPair.join('-')}`;
-            const dmCryptoKey = await deriveKeyFromPassphrase(dmPassphrase, roomId);
+            const myEcdh = getOrCreateSessionEcdhKeyPair();
+            let dmCryptoKey = null;
+            let keyMode = 'legacy-fallback';
+            let peerPub = senderEcdhPubKey || peerEcdhKeysRef.current.get(sender.trim().toLowerCase()) || null;
+            let safetyNumber = null;
+
+            if (cryptoVersion === 'x25519-ecdh-v1' && peerPub) {
+              dmCryptoKey = await deriveEcdhSharedAesKey(peerPub, roomId);
+              keyMode = 'x25519-ecdh';
+              safetyNumber = computePairSafetyNumber(myEcdh.publicKeyBase64, peerPub);
+            } else {
+              const sortedPair = [myName.toLowerCase(), sender.toLowerCase()].sort();
+              const dmPassphrase = `astra-dm-e2ee-${sortedPair.join('-')}`;
+              dmCryptoKey = await deriveKeyFromPassphrase(dmPassphrase, roomId);
+            }
+
             const base64Key = await exportKeyToBase64(dmCryptoKey);
+            const keyFingerprint = await computeKeyFingerprint(dmCryptoKey);
             setRoomKey(roomId, dmCryptoKey);
 
             const result = await decryptPayload(dmCryptoKey, iv, ciphertext);
@@ -1069,6 +1167,7 @@ export default function App() {
               senderSocketId: envelope.senderSocketId,
               timestamp,
               plaintext: result.text,
+              images: result.images || [],
               replyTo: result.replyTo,
               isSystem: false
             };
@@ -1078,7 +1177,11 @@ export default function App() {
               name: `@${sender}`,
               isPublic: false,
               isDirect: true,
-              targetUser: sender
+              targetUser: sender,
+              keyMode,
+              peerEcdhPubKey: peerPub,
+              safetyNumber,
+              keyFingerprint
             };
 
             setJoinedRooms((prev) => ({
@@ -1087,7 +1190,10 @@ export default function App() {
                 info: dmRoomInfo,
                 key: dmCryptoKey,
                 base64Key,
-                users: [{ username: sender, isAdmin: false }, { username: myName, isAdmin: false }],
+                users: [
+                  { username: sender, ecdhPubKey: peerPub, isAdmin: false },
+                  { username: myName, ecdhPubKey: myEcdh.publicKeyBase64, isAdmin: false }
+                ],
                 messages: [newMsg],
                 unreadCount: 1
               }
@@ -1106,8 +1212,11 @@ export default function App() {
               if (soundEnabledRef.current) {
                 playNotificationSound();
               }
+              const previewText = result.text
+                ? (result.text.length > 80 ? result.text.slice(0, 80) + '...' : result.text)
+                : (result.images?.length ? '📷 Sent an encrypted image' : '🔒 New direct message');
               const notif = showBrowserNotification(`@${sender} (Direct)`, {
-                body: result.text ? (result.text.length > 80 ? result.text.slice(0, 80) + '...' : result.text) : '🔒 New direct message',
+                body: previewText,
                 tag: `astra-msg-${roomId}-${id}`
               });
               if (notif) {
@@ -1124,15 +1233,50 @@ export default function App() {
         }
       }
 
-      const key = getRoomKey(roomId) || joinedRoomsRef.current[roomId]?.key;
+      let key = getRoomKey(roomId) || joinedRoomsRef.current[roomId]?.key;
+      let dmUpgradePatch = null;
+
+      // Dynamic X25519 ECDH key resolution / rotation handling for Direct Messages
+      if (roomId.startsWith('dm-') && cryptoVersion === 'x25519-ecdh-v1') {
+        const myNameLower = (usernameRef.current || '').toLowerCase();
+        const isSelfEcho = sender.toLowerCase() === myNameLower;
+        const ecdhPeerPub = isSelfEcho ? recipientEcdhPubKey : senderEcdhPubKey;
+        if (ecdhPeerPub) {
+          try {
+            const derivedKey = await deriveEcdhSharedAesKey(ecdhPeerPub, roomId);
+            key = derivedKey;
+            setRoomKey(roomId, derivedKey);
+            const myEcdh = getOrCreateSessionEcdhKeyPair();
+            dmUpgradePatch = {
+              key: derivedKey,
+              base64Key: await exportKeyToBase64(derivedKey),
+              keyMode: 'x25519-ecdh',
+              peerEcdhPubKey: ecdhPeerPub,
+              safetyNumber: computePairSafetyNumber(myEcdh.publicKeyBase64, ecdhPeerPub),
+              keyFingerprint: await computeKeyFingerprint(derivedKey)
+            };
+          } catch (e) {
+            console.warn('[ECDH] Failed deriving dynamic DM key:', e);
+          }
+        }
+      }
+
       let text = null;
+      let images = [];
       let replyTo = null;
 
       if (key) {
         const result = await decryptPayload(key, iv, ciphertext);
         text = result.text;
+        images = result.images || [];
         replyTo = result.replyTo;
       }
+
+      const mentionsMe = Boolean(
+        usernameRef.current &&
+        text &&
+        extractMentionedUsernames(text).some((u) => u.toLowerCase() === usernameRef.current.toLowerCase())
+      );
 
       const newMsg = {
         id,
@@ -1140,19 +1284,19 @@ export default function App() {
         senderSocketId: envelope.senderSocketId,
         timestamp,
         plaintext: text,
+        images,
         replyTo,
+        mentionsMe,
         isSystem: false
       };
 
       setJoinedRooms((prev) => {
         const roomData = prev[roomId];
         if (!roomData) return prev;
-        // Deduplicate: avoid appending if message with same ID already exists
         if (roomData.messages.some((m) => m.id === id)) return prev;
 
         const isCurrentActive = activeRoomIdRef.current === roomId;
         const updatedMessages = [...roomData.messages, newMsg];
-        // Enforce maximum 100 messages per room (ring buffer)
         if (updatedMessages.length > 100) {
           updatedMessages.shift();
         }
@@ -1161,27 +1305,39 @@ export default function App() {
           ...prev,
           [roomId]: {
             ...roomData,
+            ...(dmUpgradePatch ? { key: dmUpgradePatch.key, base64Key: dmUpgradePatch.base64Key } : {}),
+            info: dmUpgradePatch
+              ? {
+                  ...roomData.info,
+                  keyMode: dmUpgradePatch.keyMode,
+                  peerEcdhPubKey: dmUpgradePatch.peerEcdhPubKey,
+                  safetyNumber: dmUpgradePatch.safetyNumber,
+                  keyFingerprint: dmUpgradePatch.keyFingerprint
+                }
+              : roomData.info,
             messages: updatedMessages,
             unreadCount: isCurrentActive ? 0 : roomData.unreadCount + 1
           }
         };
       });
 
-      // Notifications & Sound for incoming message (across all chats)
+      // Notifications & Sound for incoming message (extra highlight when @mentioned)
       if (sender !== usernameRef.current) {
         const isMuted = mutedRoomsRef.current.includes(roomId);
-        if (!isMuted) {
-          if (soundEnabledRef.current) {
+        if (!isMuted || mentionsMe) {
+          if (soundEnabledRef.current || mentionsMe) {
             playNotificationSound();
           }
 
           const roomInfo = joinedRoomsRef.current[roomId]?.info;
-          const roomTitle = roomInfo?.isDirect
+          const roomTitle = mentionsMe
+            ? `🔔 @${sender} mentioned you in ${roomInfo?.name || 'Astra Chat'}`
+            : roomInfo?.isDirect
             ? `@${sender}`
             : `${sender} (${roomInfo?.name || 'Astra Chat'})`;
           const bodyPreview = text
             ? (text.length > 80 ? text.slice(0, 80) + '...' : text)
-            : '🔒 New encrypted message';
+            : (images.length > 0 ? '📷 Sent an encrypted image' : '🔒 New encrypted message');
 
           const notif = showBrowserNotification(roomTitle, {
             body: bodyPreview,
@@ -1526,17 +1682,20 @@ export default function App() {
       }
 
       setRoomKey(newRoomId, finalKeyObj);
+      const keyFingerprint = finalKeyObj ? await computeKeyFingerprint(finalKeyObj) : null;
+      const myEcdh = getOrCreateSessionEcdhKeyPair();
 
       const creatorUser = res.user || {
         socketId: socket?.id || 'creator',
         username: username || 'User',
+        ecdhPubKey: myEcdh.publicKeyBase64,
         isAdmin: true
       };
 
       setJoinedRooms((prev) => ({
         ...prev,
         [newRoomId]: {
-          info: res.room,
+          info: { ...res.room, keyFingerprint },
           key: finalKeyObj,
           base64Key: finalBase64,
           isCreator: true,
@@ -1719,9 +1878,53 @@ export default function App() {
     }
   };
 
-  // Handle Send Encrypted Message with Anti-Spam + Reply support
-  const handleSendMessage = async (plaintext, replyTo = null) => {
-    if (!activeRoomId || !plaintext.trim()) return false;
+  // Lookup helper for peer X25519 ECDH public key (RAM -> active rooms -> online list -> signaling lookup)
+  const resolvePeerEcdhPublicKey = async (targetUsername) => {
+    if (!targetUsername) return null;
+    const targetLower = targetUsername.trim().toLowerCase();
+
+    const cached = peerEcdhKeysRef.current.get(targetLower);
+    if (cached) return cached;
+
+    for (const r of Object.values(joinedRoomsRef.current || {})) {
+      const match = (r?.users || []).find(
+        (u) => u?.username?.trim().toLowerCase() === targetLower && u?.ecdhPubKey
+      );
+      if (match?.ecdhPubKey) {
+        peerEcdhKeysRef.current.set(targetLower, match.ecdhPubKey);
+        return match.ecdhPubKey;
+      }
+    }
+
+    if (typeof window !== 'undefined' && Array.isArray(window._astraKnownUsers)) {
+      const hit = window._astraKnownUsers.find(
+        (u) => u?.username?.trim().toLowerCase() === targetLower && u?.ecdhPubKey
+      );
+      if (hit?.ecdhPubKey) {
+        peerEcdhKeysRef.current.set(targetLower, hit.ecdhPubKey);
+        return hit.ecdhPubKey;
+      }
+    }
+
+    try {
+      const res = await emitWithAck('get-peer-key', { targetUsername });
+      if (res?.success && res.ecdhPubKey) {
+        peerEcdhKeysRef.current.set(targetLower, res.ecdhPubKey);
+        return res.ecdhPubKey;
+      }
+    } catch (e) {}
+
+    return null;
+  };
+
+  // Handle Send Encrypted Message with Anti-Spam + Reply + Inline E2EE Images + X25519 ECDH
+  const handleSendMessage = async (plaintext = '', replyTo = null, images = []) => {
+    const cleanText = typeof plaintext === 'string' ? plaintext.trim() : '';
+    const safeImages = Array.isArray(images)
+      ? images.filter((img) => img && isSafeImageDataUrl(img.dataUrl)).slice(0, MAX_INLINE_IMAGES_PER_MSG)
+      : [];
+
+    if (!activeRoomId || (!cleanText && safeImages.length === 0)) return false;
 
     const roomData = joinedRooms[activeRoomId];
     if (!roomData) return false;
@@ -1751,19 +1954,73 @@ export default function App() {
     }
 
     try {
-      const key = roomData.key || getRoomKey(activeRoomId);
+      let key = roomData.key || getRoomKey(activeRoomId);
+      let ecdhEnvelopeMeta = {};
+
+      // Use true X25519 ECDH pairwise key whenever peer's public key is available for Direct Messages
+      if (roomData.info?.isDirect || activeRoomId.startsWith('dm-')) {
+        const targetName =
+          roomData.info?.targetUser ||
+          (roomData.info?.name || '').replace(/^@/, '');
+        const latestPeerPub =
+          (targetName ? await resolvePeerEcdhPublicKey(targetName) : null) ||
+          roomData.info?.peerEcdhPubKey ||
+          null;
+
+        if (latestPeerPub) {
+          const myEcdh = getOrCreateSessionEcdhKeyPair();
+          key = await deriveEcdhSharedAesKey(latestPeerPub, activeRoomId);
+          setRoomKey(activeRoomId, key);
+          const safetyNumber = computePairSafetyNumber(myEcdh.publicKeyBase64, latestPeerPub);
+          const keyFingerprint = await computeKeyFingerprint(key);
+
+          ecdhEnvelopeMeta = {
+            senderEcdhPubKey: myEcdh.publicKeyBase64,
+            recipientEcdhPubKey: latestPeerPub,
+            cryptoVersion: 'x25519-ecdh-v1'
+          };
+
+          if (roomData.info?.peerEcdhPubKey !== latestPeerPub || roomData.info?.keyMode !== 'x25519-ecdh') {
+            setJoinedRooms((prev) => {
+              const cur = prev[activeRoomId];
+              if (!cur) return prev;
+              return {
+                ...prev,
+                [activeRoomId]: {
+                  ...cur,
+                  key,
+                  info: {
+                    ...cur.info,
+                    keyMode: 'x25519-ecdh',
+                    peerEcdhPubKey: latestPeerPub,
+                    safetyNumber,
+                    keyFingerprint
+                  }
+                }
+              };
+            });
+          }
+        }
+      }
+
       if (!key) {
         throw new Error('Encryption key is not available for this room.');
       }
 
-      // JSON payload containing text and optional replyTo
+      // JSON payload containing text, optional inline images, and optional replyTo
       const payloadObj = {
-        text: plaintext.trim(),
+        text: cleanText,
+        ...(safeImages.length > 0 ? { images: safeImages } : {}),
         replyTo: replyTo ? { id: replyTo.id, sender: replyTo.sender, text: replyTo.text } : null
       };
 
       // Web Crypto API AES-256-GCM Encryption before transmission
       const { iv, ciphertext } = await encryptMessage(key, JSON.stringify(payloadObj));
+
+      if (ciphertext.length > 62 * 1024) {
+        addToast('Message + attached image size exceeds 64 KB E2EE frame limit. Remove an image or use P2P transfer.', 'error');
+        return false;
+      }
 
       recentMsgTimestampsRef.current.push(Date.now());
 
@@ -1771,6 +2028,7 @@ export default function App() {
         id: `msg-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
         iv,
         ciphertext,
+        ...ecdhEnvelopeMeta,
         clientTimestamp: Date.now()
       };
 
@@ -1839,6 +2097,7 @@ export default function App() {
       const existingMsg = (roomData.messages || []).find((m) => m.id === messageId);
       const payloadObj = {
         text: newPlaintext.trim(),
+        ...(existingMsg?.images?.length ? { images: existingMsg.images } : {}),
         replyTo: existingMsg?.replyTo || null,
         isEdited: true,
         editedAt: Date.now()
@@ -1893,10 +2152,24 @@ export default function App() {
     }
 
     try {
-      // Derive shared E2EE crypto key using their pair salt
-      const dmPassphrase = `astra-dm-e2ee-${sortedPair.join('-')}`;
-      const dmCryptoKey = await deriveKeyFromPassphrase(dmPassphrase, dmRoomId);
+      // Attempt true X25519 ECDH shared key exchange with peer's ephemeral public key
+      const myEcdh = getOrCreateSessionEcdhKeyPair();
+      const peerPubKey = await resolvePeerEcdhPublicKey(targetUsername);
+      let dmCryptoKey = null;
+      let keyMode = 'legacy-fallback';
+      let safetyNumber = null;
+
+      if (peerPubKey) {
+        dmCryptoKey = await deriveEcdhSharedAesKey(peerPubKey, dmRoomId);
+        keyMode = 'x25519-ecdh';
+        safetyNumber = computePairSafetyNumber(myEcdh.publicKeyBase64, peerPubKey);
+      } else {
+        const dmPassphrase = `astra-dm-e2ee-${sortedPair.join('-')}`;
+        dmCryptoKey = await deriveKeyFromPassphrase(dmPassphrase, dmRoomId);
+      }
+
       const base64Key = await exportKeyToBase64(dmCryptoKey);
+      const keyFingerprint = await computeKeyFingerprint(dmCryptoKey);
       setRoomKey(dmRoomId, dmCryptoKey);
 
       // Join DM room on server (direct 2-person private room)
@@ -1914,7 +2187,11 @@ export default function App() {
         name: `@${targetUsername}`,
         isPublic: false,
         isDirect: true,
-        targetUser: targetUsername
+        targetUser: targetUsername,
+        keyMode,
+        peerEcdhPubKey: peerPubKey,
+        safetyNumber,
+        keyFingerprint
       };
 
       setJoinedRooms((prev) => ({
@@ -1924,7 +2201,10 @@ export default function App() {
           key: dmCryptoKey,
           base64Key,
           isDirect: true,
-          users: res?.users || [{ socketId, username, isAdmin: true }, { username: targetUsername, isAdmin: true }],
+          users: res?.users || [
+            { socketId, username, ecdhPubKey: myEcdh.publicKeyBase64, isAdmin: true },
+            { username: targetUsername, ecdhPubKey: peerPubKey, isAdmin: true }
+          ],
           messages: [],
           unreadCount: 0
         }
@@ -1934,7 +2214,12 @@ export default function App() {
       if (window.innerWidth < 768) {
         window.history.pushState({ chatRoom: dmRoomId }, '');
       }
-      addToast(`Direct conversation with @${targetUsername} started.`, 'success');
+      addToast(
+        peerPubKey
+          ? `X25519 ECDH encrypted chat with @${targetUsername} ready.`
+          : `Direct conversation with @${targetUsername} started (ECDH pending peer online).`,
+        'success'
+      );
     } catch (err) {
       addToast(err.message || 'Error opening direct message.', 'error');
     }
@@ -2104,6 +2389,7 @@ export default function App() {
         onDeclineP2PFile={declineFileTransfer}
         onCancelP2PFile={cancelFileTransfer}
         spamCooldownSeconds={spamCooldownSeconds}
+        serverIdentityStatus={serverIdentityStatus}
       />
 
       {/* Modals & Popups */}
@@ -2209,6 +2495,7 @@ export default function App() {
         isVideoOn={isVideoOn}
         isScreenSharing={isScreenSharing}
         isSpeakingSelf={isSpeakingSelf}
+        isMediaE2EEActive={isMediaE2EEActive}
         callDuration={callDuration}
         onToggleAudio={toggleAudio}
         onToggleVideo={toggleVideo}

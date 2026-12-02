@@ -1,0 +1,32 @@
+{
+  "name": "Astra Chat — Ephemeral E2EE Messenger",
+  "short_name": "Astra Chat",
+  "description": "Zero-database, ephemeral end-to-end encrypted web chat, WebRTC calls & direct P2P file sharing.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0f172a",
+  "theme_color": "#18222d",
+  "categories": ["social", "security", "communication"],
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./pwa-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
