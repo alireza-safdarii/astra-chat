@@ -11,12 +11,13 @@
 [![Zero Database](https://img.shields.io/badge/Architecture-Zero--Database_%7C_In--RAM-64748b?style=for-the-badge&logo=cloudflareworkers&logoColor=white)](#)
 [![PWA Ready](https://img.shields.io/badge/PWA_Ready-Offline_QR_%26_Installable-8b5cf6?style=for-the-badge&logo=pwa&logoColor=white)](#)
 
-**[🇮🇷 نسخه فارسی (Persian)](#-آسترا-چت-مستندات-فارسی)** &nbsp;|&nbsp; **[🇬🇧 English Documentation](#-astra-chat-english-documentation)**
+**[🇮🇷 نسخه فارسی (Persian)](#persian-docs)** &nbsp;|&nbsp; **[🇬🇧 English Documentation](#english-docs)**
 
 </div>
 
 ---
 
+<a id="persian-docs"></a>
 <div dir="rtl">
 
 ## 🛡️ آسترا چت (مستندات فارسی)
@@ -134,6 +135,7 @@ npx wrangler deploy
 
 ---
 
+<a id="english-docs"></a>
 <div dir="ltr">
 
 ## 🌍 Astra Chat (English Documentation)
