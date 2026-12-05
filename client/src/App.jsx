@@ -10,8 +10,9 @@ import RoomMembersModal from './components/RoomMembersModal';
 import JoinRoomKeyModal from './components/JoinRoomKeyModal';
 import CallModal from './components/CallModal';
 import DeviceSettingsModal from './components/DeviceSettingsModal';
-import AdminDashboardModal from './components/AdminDashboardModal';
 import InviteManagerModal from './components/InviteManagerModal';
+
+const AdminDashboardModal = React.lazy(() => import('./components/AdminDashboardModal'));
 import InactivityBanner from './components/InactivityBanner';
 import OnboardingModal from './components/OnboardingModal';
 import Toast from './components/Toast';
@@ -2445,25 +2446,29 @@ export default function App() {
         onConfirmKey={handleConfirmRoomKey}
       />
 
-      <AdminDashboardModal
-        isOpen={showAdminDashboard}
-        joinedRooms={joinedRooms}
-        publicRooms={publicRooms}
-        currentUsername={username}
-        currentSocketId={socketId}
-        isServerless={isServerless}
-        onDeleteRoom={handleDeleteRoom}
-        onClose={() => {
-          setShowAdminDashboard(false);
-          const hash = (window.location.hash || '').toLowerCase();
-          const path = (window.location.pathname || '').toLowerCase().replace(/\/+$/, '');
-          if (hash === '#astravistababy' || hash === '#admin') {
-            window.history.replaceState(null, '', window.location.pathname || '/');
-          } else if (path === '/astravistababy' || path === '/admin') {
-            window.history.replaceState(null, '', '/');
-          }
-        }}
-      />
+      {showAdminDashboard && (
+        <React.Suspense fallback={null}>
+          <AdminDashboardModal
+            isOpen={showAdminDashboard}
+            joinedRooms={joinedRooms}
+            publicRooms={publicRooms}
+            currentUsername={username}
+            currentSocketId={socketId}
+            isServerless={isServerless}
+            onDeleteRoom={handleDeleteRoom}
+            onClose={() => {
+              setShowAdminDashboard(false);
+              const hash = (window.location.hash || '').toLowerCase();
+              const path = (window.location.pathname || '').toLowerCase().replace(/\/+$/, '');
+              if (hash === '#astravistababy' || hash === '#admin') {
+                window.history.replaceState(null, '', window.location.pathname || '/');
+              } else if (path === '/astravistababy' || path === '/admin') {
+                window.history.replaceState(null, '', '/');
+              }
+            }}
+          />
+        </React.Suspense>
+      )}
 
       <DeviceSettingsModal
         isOpen={showDeviceSettingsModal}

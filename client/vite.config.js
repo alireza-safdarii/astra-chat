@@ -9,6 +9,12 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           const norm = id.replace(/\\/g, '/');
+          if (norm.includes('/src/components/AdminDashboardModal')) {
+            return 'chunk-admin';
+          }
+          if (norm.includes('/src/components/CallModal') || norm.includes('/src/components/ChatSettingsModal') || norm.includes('/src/components/InviteManagerModal')) {
+            return 'chunk-modals';
+          }
           if (!norm.includes('/node_modules/')) return;
           if (norm.includes('/react/') || norm.includes('/react-dom/') || norm.includes('/scheduler/')) {
             return 'vendor-react';

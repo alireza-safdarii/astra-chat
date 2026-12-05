@@ -5,7 +5,23 @@ import ErrorBoundary from './components/ErrorBoundary.jsx';
 import { isStaticEdgeHost } from './utils/helpers.js';
 import './index.css';
 
-const App = lazy(() => import('./App.jsx'));
+const lazyWithRetry = (importer, retries = 3, delayMs = 600) =>
+  lazy(async () => {
+    let lastErr;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        return await importer();
+      } catch (err) {
+        lastErr = err;
+        if (attempt < retries) {
+          await new Promise((r) => setTimeout(r, delayMs * (attempt + 1)));
+        }
+      }
+    }
+    throw lastErr;
+  });
+
+const App = lazyWithRetry(() => import('./App.jsx'), 3, 600);
 
 const reportEdgeError = (payload) => {
   try {
