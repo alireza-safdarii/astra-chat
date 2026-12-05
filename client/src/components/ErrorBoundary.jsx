@@ -1,5 +1,4 @@
 import React from 'react';
-import { AlertOctagon, RefreshCw, ShieldAlert } from 'lucide-react';
 import { isStaticEdgeHost } from '../utils/helpers';
 
 export default class ErrorBoundary extends React.Component {
@@ -83,7 +82,11 @@ export default class ErrorBoundary extends React.Component {
       return (
         <div className="fixed inset-0 flex flex-col items-center justify-center p-6 bg-gray-900 text-white select-none z-[9999]">
           <div className="w-16 h-16 rounded-2xl bg-rose-500/20 text-rose-400 flex items-center justify-center mb-4 border border-rose-500/30">
-            <AlertOctagon className="w-8 h-8" />
+            <svg className="w-8 h-8" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2" />
+              <line x1="12" y1="8" x2="12" y2="12" />
+              <line x1="12" y1="16" x2="12.01" y2="16" />
+            </svg>
           </div>
 
           <h2 className="text-xl sm:text-2xl font-bold mb-2 text-center">
@@ -105,7 +108,12 @@ export default class ErrorBoundary extends React.Component {
               onClick={this.handleReload}
               className="px-4 py-2 bg-tg-blue hover:bg-blue-600 active:scale-95 text-white text-xs sm:text-sm font-semibold rounded-xl flex items-center gap-2 transition-all shadow-lg shadow-tg-blue/20"
             >
-              <RefreshCw className="w-4 h-4" />
+              <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+                <path d="M21 3v5h-5" />
+                <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+                <path d="M8 16H3v5" />
+              </svg>
               <span>Reload Application</span>
             </button>
 

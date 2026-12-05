@@ -228,6 +228,7 @@ const STATIC_EDGE_HOST_SUFFIXES = [
   '.workers.dev',
   '.netlify.app',
   '.vercel.app',
+  'chat.alirezasafdari.ir',
 ];
 
 /**

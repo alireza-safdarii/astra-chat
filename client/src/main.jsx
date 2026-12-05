@@ -1,10 +1,11 @@
-import React, { useState, useEffect, useLayoutEffect, useCallback } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useLayoutEffect, useCallback } from 'react';
 import ReactDOM from 'react-dom/client';
-import App from './App.jsx';
 import LandingPage from './components/LandingPage.jsx';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
 import { isStaticEdgeHost } from './utils/helpers.js';
 import './index.css';
+
+const App = lazy(() => import('./App.jsx'));
 
 const reportEdgeError = (payload) => {
   try {
@@ -177,7 +178,18 @@ function RootRouter() {
   }, []);
 
   if (showChat) {
-    return <App />;
+    return (
+      <Suspense
+        fallback={
+          <div className="fixed inset-0 flex flex-col items-center justify-center bg-[#18222d] text-white select-none">
+            <div className="w-10 h-10 rounded-full border-2 border-sky-400 border-t-transparent animate-spin mb-3" />
+            <p className="text-xs font-medium text-slate-300 tracking-wide">Loading Astra Chat...</p>
+          </div>
+        }
+      >
+        <App />
+      </Suspense>
+    );
   }
 
   return <LandingPage onEnterChat={handleEnterChat} />;

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import './LandingPage.css';
 
-const SETUP_COMMANDS = `git clone https://github.com/astraborg/astra-chat.git
+const SETUP_COMMANDS = `git clone https://github.com/alireza-safdarii/astra-chat.git
 cd astra-chat
 npm install
 npm run build
@@ -61,7 +61,7 @@ export default function LandingPage({ onEnterChat }) {
           <div className="nav-links">
             <a href="#features" onClick={(e) => handleSectionScroll(e, 'features')}>Features</a>
             <a href="#setup" onClick={(e) => handleSectionScroll(e, 'setup')}>Self-host</a>
-            <a className="button" href="https://github.com/astraborg/astra-chat">GitHub</a>
+            <a className="button" href="https://github.com/alireza-safdarii/astra-chat">GitHub</a>
           </div>
         </nav>
       </header>
@@ -157,7 +157,7 @@ export default function LandingPage({ onEnterChat }) {
           <div>
             <h2>Run your own instance.</h2>
             <p>Use Node.js 18 or later to build the client and start the server locally.</p>
-            <a className="button" href="https://github.com/astraborg/astra-chat#-getting-started">Read the setup guide</a>
+            <a className="button" href="https://github.com/alireza-safdarii/astra-chat#-getting-started">Read the setup guide</a>
           </div>
 
           <div className="terminal">
@@ -191,7 +191,7 @@ export default function LandingPage({ onEnterChat }) {
       <footer>
         <div className="wrap footer-row">
           <span>Astra Chat</span>
-          <a href="https://github.com/astraborg/astra-chat">Source on GitHub</a>
+          <a href="https://github.com/alireza-safdarii/astra-chat">Source on GitHub</a>
         </div>
       </footer>
     </div>

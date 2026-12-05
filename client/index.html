@@ -13,10 +13,11 @@
     <meta name="theme-color" content="#f7f6f2" />
     <meta name="format-detection" content="telephone=no" />
     <title>Astra Chat — Private conversations, here for now</title>
-    <!-- Web Fonts -->
+    <!-- Web Fonts (non-render-blocking so slow font CDNs never stall initial paint) -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Inter:wght@300;400;500;600;700;800&family=Manrope:wght@500;600;700;800&family=Vazirmatn:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Inter:wght@300;400;500;600;700;800&family=Manrope:wght@500;600;700;800&family=Vazirmatn:wght@300;400;500;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+    <noscript><link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Inter:wght@300;400;500;600;700;800&family=Manrope:wght@500;600;700;800&family=Vazirmatn:wght@300;400;500;600;700;800&display=swap" rel="stylesheet"></noscript>
   </head>
   <body class="bg-gray-100 dark:bg-tg-dark text-gray-900 dark:text-gray-100 antialiased font-sans">
     <div id="root"></div>

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { io } from 'socket.io-client';
 import { ServerlessSignalingTransport } from '../network/serverlessTransport';
-import { isStaticEdgeHost } from '../utils/helpers';
+import { isStaticEdgeHost, isJsonResponse } from '../utils/helpers';
 
 export function useSocket() {
   const socketRef = useRef(null);
@@ -12,10 +12,12 @@ export function useSocket() {
   useEffect(() => {
     const preferServerless = isStaticEdgeHost();
 
+    let cancelled = false;
     let client = null;
     let fallbackTimer = null;
 
     const setupServerlessTransport = () => {
+      if (cancelled) return;
       console.log('[Signaling] Activating Decentralized Serverless Transport (MQTT over WSS)...');
       if (client && typeof client.disconnect === 'function') {
         try { client.disconnect(); } catch (e) {}
@@ -27,11 +29,13 @@ export function useSocket() {
       setSocketId(serverless.id);
 
       serverless.on('connect', () => {
+        if (cancelled) return;
         setIsConnected(true);
         setSocketId(serverless.id);
       });
 
       serverless.on('disconnect', () => {
+        if (cancelled) return;
         setIsConnected(false);
       });
 
@@ -40,10 +44,8 @@ export function useSocket() {
       }
     };
 
-    if (preferServerless) {
-      setupServerlessTransport();
-    } else {
-      // Attempt Socket.IO local/custom server first
+    const startSocketIoClient = () => {
+      if (cancelled) return;
       client = io({
         reconnection: true,
         reconnectionAttempts: 3,
@@ -57,32 +59,52 @@ export function useSocket() {
 
       client.on('connect', () => {
         if (fallbackTimer) clearTimeout(fallbackTimer);
+        if (cancelled) return;
         setIsConnected(true);
         setSocketId(client.id);
         setIsServerless(false);
       });
 
       client.on('disconnect', () => {
+        if (cancelled) return;
         setIsConnected(false);
       });
 
       // If cannot connect to local server within 3 seconds, auto-fallback to serverless
       fallbackTimer = setTimeout(() => {
-        if (!client.connected) {
+        if (!cancelled && client && !client.connected) {
           console.warn('[Signaling] Local Socket.IO unreachable. Automatically falling back to Serverless Mode...');
           setupServerlessTransport();
         }
       }, 3000);
 
       client.on('connect_error', () => {
-        if (!client.connected) {
+        if (!cancelled && client && !client.connected) {
           console.warn('[Signaling] Socket.IO connection failed. Switching to Serverless Mode...');
           setupServerlessTransport();
         }
       });
+    };
+
+    if (preferServerless) {
+      setupServerlessTransport();
+    } else {
+      fetch('/api/health', { method: 'GET', cache: 'no-store' })
+        .then((res) => {
+          if (cancelled) return;
+          if (res.ok && isJsonResponse(res)) {
+            startSocketIoClient();
+          } else {
+            setupServerlessTransport();
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setupServerlessTransport();
+        });
     }
 
     return () => {
+      cancelled = true;
       if (fallbackTimer) clearTimeout(fallbackTimer);
       if (socketRef.current && typeof socketRef.current.disconnect === 'function') {
         socketRef.current.disconnect();
