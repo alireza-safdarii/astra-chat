@@ -12,8 +12,17 @@ export default defineConfig({
           if (norm.includes('/src/components/AdminDashboardModal')) {
             return 'chunk-admin';
           }
-          if (norm.includes('/src/components/CallModal') || norm.includes('/src/components/ChatSettingsModal') || norm.includes('/src/components/InviteManagerModal')) {
+          if (norm.includes('/src/components/ChatArea') || norm.includes('/src/components/Sidebar') || norm.includes('/src/components/MessageBubble') || norm.includes('/src/components/ChatSettingsModal')) {
+            return 'chunk-chat';
+          }
+          if (norm.includes('/src/components/CallModal') || norm.includes('/src/components/InviteManagerModal') || norm.includes('/src/components/OnboardingModal')) {
             return 'chunk-modals';
+          }
+          if (norm.includes('/src/network/serverlessTransport')) {
+            return 'chunk-serverless';
+          }
+          if (norm.includes('/src/hooks/useWebRTC') || norm.includes('/src/hooks/useP2PFileTransfer') || norm.includes('/src/webrtc/')) {
+            return 'chunk-webrtc';
           }
           if (!norm.includes('/node_modules/')) return;
           if (norm.includes('/react/') || norm.includes('/react-dom/') || norm.includes('/scheduler/')) {
