@@ -48,6 +48,35 @@ import { extractMentionedUsernames } from './utils/markdownRenderer';
 
 const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
 const WARNING_THRESHOLD_SECONDS = 5 * 60; // 5 minutes countdown warning (300 seconds)
+const MAX_ROOM_MESSAGES = 100;
+const MAX_SESSION_MESSAGES_PER_ROOM = 40;
+const MAX_SESSION_IMAGE_MESSAGES_PER_ROOM = 4;
+
+const appendBoundedMessage = (messages = [], nextMsg, limit = MAX_ROOM_MESSAGES) => {
+  const list = Array.isArray(messages) ? messages : [];
+  if (list.length < limit) {
+    return [...list, nextMsg];
+  }
+  return [...list.slice(list.length - limit + 1), nextMsg];
+};
+
+const compactMessagesForSession = (messages = []) => {
+  const recent = Array.isArray(messages)
+    ? messages.slice(-MAX_SESSION_MESSAGES_PER_ROOM)
+    : [];
+  // Keep inline base64 images only for the newest messages so sessionStorage stays fast and bounded
+  const cutoffIdx = Math.max(0, recent.length - MAX_SESSION_IMAGE_MESSAGES_PER_ROOM);
+  return recent.map((m, idx) => {
+    if (idx < cutoffIdx && Array.isArray(m?.images) && m.images.length > 0) {
+      return {
+        ...m,
+        images: [],
+        plaintext: m.plaintext || `[${m.images.length} image(s) omitted on reload]`
+      };
+    }
+    return m;
+  });
+};
 
 const saveSessionToStorage = (rooms, activeId, user) => {
   try {
@@ -56,15 +85,15 @@ const saveSessionToStorage = (rooms, activeId, user) => {
       sessionStorage.setItem('telecrypt_username', user);
     }
     // Room keys and message history are NEVER saved to localStorage (Zero-Disk Ephemeral)
-    // For single-tab reload survival, store encrypted/ephemeral state in sessionStorage only
+    // For single-tab reload survival, store bounded ephemeral state in sessionStorage only
     if (rooms && typeof rooms === 'object') {
       const serializable = {};
       for (const [id, r] of Object.entries(rooms)) {
         serializable[id] = {
           info: r.info ? { ...r.info, activeCall: null } : r.info,
           base64Key: r.base64Key,
-          users: r.users || [],
-          messages: r.messages || [],
+          users: (r.users || []).slice(0, 100),
+          messages: compactMessagesForSession(r.messages),
           unreadCount: r.unreadCount || 0
         };
       }
@@ -375,17 +404,36 @@ export default function App() {
     restoreKeys();
   }, []);
 
-  // Save session state to sessionStorage whenever joined rooms, active room, or username changes
+  // Debounce sessionStorage writes to avoid synchronous JSON serialization jank on every message/event
   useEffect(() => {
-    saveSessionToStorage(joinedRooms, activeRoomId, username);
+    const timerId = setTimeout(() => {
+      saveSessionToStorage(joinedRooms, activeRoomId, username);
+    }, 500);
+    return () => clearTimeout(timerId);
   }, [joinedRooms, activeRoomId, username]);
+
+  // Flush latest ephemeral session state synchronously right before tab reload/close
+  useEffect(() => {
+    const flushOnUnload = () => {
+      saveSessionToStorage(joinedRoomsRef.current, activeRoomIdRef.current, usernameRef.current);
+    };
+    window.addEventListener('pagehide', flushOnUnload);
+    window.addEventListener('beforeunload', flushOnUnload);
+    return () => {
+      window.removeEventListener('pagehide', flushOnUnload);
+      window.removeEventListener('beforeunload', flushOnUnload);
+    };
+  }, []);
 
   // Inactivity tracking (30 minutes timeout with 5-minute countdown alert)
   const lastActivityRef = useRef(initialSessionRef.current?.lastActive || Date.now());
+  const lastInteractionCheckRef = useRef(0);
   const lastActivityWriteRef = useRef(0);
   const lastActivityPingRef = useRef(0);
   const isWipingRef = useRef(false);
   const [countdownSeconds, setCountdownSeconds] = useState(null);
+  const countdownSecondsRef = useRef(null);
+  countdownSecondsRef.current = countdownSeconds;
   const inactivityNotifSentRef = useRef(false);
 
   // Onboarding modal state (shown once after username registration)
@@ -511,8 +559,16 @@ export default function App() {
 
   const resetActivity = useCallback(() => {
     const now = Date.now();
+    // Throttle high-frequency events (mousemove/scroll) before hitting synchronous localStorage
+    if (now - lastInteractionCheckRef.current < 1000 && countdownSecondsRef.current === null) {
+      return;
+    }
+    lastInteractionCheckRef.current = now;
+
     const hasActiveSession = Boolean(usernameRef.current || Object.keys(joinedRoomsRef.current).length > 0);
-    const storedLast = Number(localStorage.getItem('telecrypt_last_active') || lastActivityRef.current || now);
+    const storedLast = hasActiveSession
+      ? Number(localStorage.getItem('telecrypt_last_active') || lastActivityRef.current || now)
+      : now;
 
     // Crucial: if session already exceeded 30 minutes while backgrounded/closed, wipe immediately on wakeup instead of resetting!
     if (hasActiveSession && storedLast > 0 && now - storedLast >= INACTIVITY_TIMEOUT_MS) {
@@ -530,7 +586,9 @@ export default function App() {
       lastActivityPingRef.current = now;
       emitWithAck('activity-ping', {}).catch(() => {});
     }
-    setCountdownSeconds(null);
+    if (countdownSecondsRef.current !== null) {
+      setCountdownSeconds(null);
+    }
     inactivityNotifSentRef.current = false;
   }, [emitWithAck]);
 
@@ -577,9 +635,20 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let pollTimeoutId = null;
+    let isDisposed = false;
+
+    const scheduleNextCheck = (remainingSecs = Infinity) => {
+      if (isDisposed) return;
+      if (pollTimeoutId) clearTimeout(pollTimeoutId);
+      const delayMs = remainingSecs <= WARNING_THRESHOLD_SECONDS + 15 ? 1000 : 5000;
+      pollTimeoutId = setTimeout(checkExpiration, delayMs);
+    };
+
     const checkExpiration = () => {
       if (!usernameRef.current && Object.keys(joinedRoomsRef.current).length === 0) {
-        setCountdownSeconds(null);
+        if (countdownSecondsRef.current !== null) setCountdownSeconds(null);
+        scheduleNextCheck(Infinity);
         return;
       }
 
@@ -590,7 +659,7 @@ export default function App() {
       const remainingSecs = Math.max(0, Math.floor(remainingMs / 1000));
 
       if (remainingSecs <= 0) {
-        setCountdownSeconds(null);
+        if (countdownSecondsRef.current !== null) setCountdownSeconds(null);
         handleInactivityWipeRef.current?.();
       } else if (remainingSecs <= WARNING_THRESHOLD_SECONDS) {
         // Last 5 minutes: show countdown warning banner & send browser notification!
@@ -610,9 +679,11 @@ export default function App() {
           }
         }
       } else {
-        setCountdownSeconds(null);
+        if (countdownSecondsRef.current !== null) setCountdownSeconds(null);
         inactivityNotifSentRef.current = false;
       }
+
+      scheduleNextCheck(remainingSecs);
     };
 
     const handleUserInteraction = () => resetActivity();
@@ -630,15 +701,15 @@ export default function App() {
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
     checkExpiration();
-    const interval = setInterval(checkExpiration, 1000);
 
     return () => {
+      isDisposed = true;
       for (const ev of events) {
         window.removeEventListener(ev, handleUserInteraction);
       }
       window.removeEventListener('focus', handleVisibilityOrFocus);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
-      clearInterval(interval);
+      if (pollTimeoutId) clearTimeout(pollTimeoutId);
     };
   }, [resetActivity]);
 
@@ -995,7 +1066,7 @@ export default function App() {
           [roomId]: {
             ...roomData,
             users: users || [...roomData.users, user],
-            messages: [...roomData.messages, systemMsg]
+            messages: appendBoundedMessage(roomData.messages, systemMsg)
           }
         };
       });
@@ -1006,9 +1077,9 @@ export default function App() {
         const roomData = prev[roomId];
         if (!roomData) return prev;
 
-        const msgs = [...roomData.messages];
+        let msgs = [...roomData.messages];
         if (leavingUser) {
-          msgs.push({
+          msgs = appendBoundedMessage(msgs, {
             id: `sys-left-${Date.now()}`,
             isSystem: true,
             text: `"${leavingUser.username}" left the room.`
@@ -1016,7 +1087,7 @@ export default function App() {
         }
         if (newAdmin) {
           const isMeNewAdmin = newAdmin.socketId === socketId;
-          msgs.push({
+          msgs = appendBoundedMessage(msgs, {
             id: `sys-admin-${Date.now()}`,
             isSystem: true,
             text: isMeNewAdmin
@@ -1065,14 +1136,11 @@ export default function App() {
           [roomId]: {
             ...roomData,
             users: remainingUsers || roomData.users.filter((u) => u.socketId !== kickedUser.socketId),
-            messages: [
-              ...roomData.messages,
-              {
-                id: `sys-kick-${Date.now()}`,
-                isSystem: true,
-                text: `"${kickedUser.username}" was removed by administrator.`
-              }
-            ]
+            messages: appendBoundedMessage(roomData.messages, {
+              id: `sys-kick-${Date.now()}`,
+              isSystem: true,
+              text: `"${kickedUser.username}" was removed by administrator.`
+            })
           }
         };
       });
@@ -1297,10 +1365,7 @@ export default function App() {
         if (roomData.messages.some((m) => m.id === id)) return prev;
 
         const isCurrentActive = activeRoomIdRef.current === roomId;
-        const updatedMessages = [...roomData.messages, newMsg];
-        if (updatedMessages.length > 100) {
-          updatedMessages.shift();
-        }
+        const updatedMessages = appendBoundedMessage(roomData.messages, newMsg);
 
         return {
           ...prev,
@@ -1581,7 +1646,7 @@ export default function App() {
           ...prev,
           [roomId]: {
             ...roomData,
-            messages: [...roomData.messages, p2pMessage],
+            messages: appendBoundedMessage(roomData.messages, p2pMessage),
             unreadCount: activeRoomIdRef.current === roomId ? 0 : roomData.unreadCount + 1
           }
         };

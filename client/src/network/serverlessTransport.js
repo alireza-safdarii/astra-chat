@@ -17,10 +17,33 @@ const PUBLIC_BROKERS = [
   'wss://test.mosquitto.org:8081'
 ];
 
+const PREFERRED_BROKER_KEY = 'astra_preferred_mqtt_broker';
+const WS_CONNECT_TIMEOUT_MS = 4500;
 const RATE_LIMIT_MAX_MESSAGES = 5;
 const RATE_LIMIT_WINDOW_MS = 3000;
 const INBOUND_FLOOD_MAX_MESSAGES = 8;
 const MAX_MESSAGE_PAYLOAD_BYTES = 64 * 1024;
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+
+/** Assemble an MQTT binary control/publish packet directly into one Uint8Array (avoids O(N) array spread). */
+function buildMqttPacket(headerByte, varHeader, payloadBytes = null) {
+  const vhLen = varHeader.length;
+  const plLen = payloadBytes ? payloadBytes.length : 0;
+  const remLen = vhLen + plLen;
+  const remLenBytes = encodeRemainingLength(remLen);
+  const packet = new Uint8Array(1 + remLenBytes.length + remLen);
+  packet[0] = headerByte;
+  let offset = 1;
+  for (let i = 0; i < remLenBytes.length; i++) {
+    packet[offset++] = remLenBytes[i];
+  }
+  packet.set(varHeader, offset);
+  if (payloadBytes && plLen > 0) {
+    packet.set(payloadBytes, offset + vhLen);
+  }
+  return packet;
+}
 
 // Helper: MQTT variable length integer encoder
 function encodeRemainingLength(length) {
@@ -71,9 +94,17 @@ function mqttTopicMatches(filter, topic) {
 
 export class ServerlessSignalingTransport {
   constructor(customBrokerUrl = null) {
+    let preferredBroker = null;
+    try {
+      preferredBroker = typeof localStorage !== 'undefined' ? localStorage.getItem(PREFERRED_BROKER_KEY) : null;
+    } catch {}
+    this.brokers = preferredBroker && PUBLIC_BROKERS.includes(preferredBroker)
+      ? [preferredBroker, ...PUBLIC_BROKERS.filter((b) => b !== preferredBroker)]
+      : PUBLIC_BROKERS;
     this.brokerIndex = 0;
     this.customBrokerUrl = customBrokerUrl;
     this.ws = null;
+    this.connectTimeout = null;
     this.id = `peer_${Math.random().toString(36).substring(2, 9)}_${Date.now().toString(36)}`;
     this.username = 'Anonymous';
     this.ecdhPubKey = null;
@@ -88,6 +119,7 @@ export class ServerlessSignalingTransport {
     this.heartbeatInterval = null;
     this.activeRooms = new Map(); // roomId -> { roomData, peers: Map(peerId -> { lastSeen, username }) }
     this.knownPublicRooms = new Map();
+    this.lastPublicRoomsSignature = '';
     this.knownOnlineUsers = new Map(); // socketId -> { socketId, username, rooms, lastSeen }
     this.outboundMsgTimestamps = [];
     this.inboundMsgTimestamps = new Map(); // senderSocketId -> number[]
@@ -202,11 +234,25 @@ export class ServerlessSignalingTransport {
     }, true);
   }
 
+  /** Emit public room list to UI only when room ids, titles, passphrases, or counts actually change. */
+  emitPublicRoomsIfChanged(force = false) {
+    const rooms = Array.from(this.knownPublicRooms.values());
+    const signature = rooms
+      .map((r) => `${r.roomId}|${r.name}|${r.emoji}|${Boolean(r.hasPassphrase)}|${r.userCount ?? 0}`)
+      .sort()
+      .join('\n');
+    if (!force && signature === this.lastPublicRoomsSignature) {
+      return;
+    }
+    this.lastPublicRoomsSignature = signature;
+    this.emitLocal('public-rooms-updated', rooms);
+  }
+
   /** Remove public room from local Explore list and clear broker retained message. */
   clearPublicRoomMeta(roomId) {
     const hadRoom = this.knownPublicRooms.delete(roomId);
     if (hadRoom) {
-      this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
+      this.emitPublicRoomsIfChanged();
     }
     this.publish(`astra/public/rooms/${roomId}`, { roomId, deleted: true });
     this.publish(`astra/public/rooms/${roomId}`, '', true);
@@ -239,7 +285,8 @@ export class ServerlessSignalingTransport {
 
   getBrokerUrl() {
     if (this.customBrokerUrl) return this.customBrokerUrl;
-    return PUBLIC_BROKERS[this.brokerIndex % PUBLIC_BROKERS.length];
+    const pool = this.brokers || PUBLIC_BROKERS;
+    return pool[this.brokerIndex % pool.length];
   }
 
   connect() {
@@ -248,27 +295,57 @@ export class ServerlessSignalingTransport {
       return;
     }
 
+    if (this.connectTimeout) {
+      clearTimeout(this.connectTimeout);
+      this.connectTimeout = null;
+    }
+
     const url = this.getBrokerUrl();
     console.log(`[ServerlessTransport] Connecting to decentralized broker: ${url} (Peer: ${this.id})`);
 
     try {
-      this.ws = new WebSocket(url, ['mqtt']);
-      this.ws.binaryType = 'arraybuffer';
+      const ws = new WebSocket(url, ['mqtt']);
+      ws.binaryType = 'arraybuffer';
+      this.ws = ws;
 
-      this.ws.onopen = () => {
-        if (this.manuallyDisconnected) {
-          this.ws?.close();
+      // Fail over quickly if a broker TLS/WebSocket handshake hangs on restricted networks
+      this.connectTimeout = setTimeout(() => {
+        this.connectTimeout = null;
+        if (this.manuallyDisconnected || this.ws !== ws || ws.readyState !== WebSocket.CONNECTING) return;
+        console.warn(`[ServerlessTransport] Broker connect timeout after ${WS_CONNECT_TIMEOUT_MS}ms at ${url}; trying next broker...`);
+        try {
+          ws.onclose = null;
+          ws.onerror = null;
+          ws.close();
+        } catch {}
+        this.ws = null;
+        this.brokerIndex++;
+        this.connect();
+      }, WS_CONNECT_TIMEOUT_MS);
+
+      ws.onopen = () => {
+        if (this.connectTimeout) {
+          clearTimeout(this.connectTimeout);
+          this.connectTimeout = null;
+        }
+        if (this.manuallyDisconnected || this.ws !== ws) {
+          ws?.close();
           return;
         }
         this.sendConnectPacket();
       };
 
-      this.ws.onmessage = (event) => {
-        if (this.manuallyDisconnected) return;
+      ws.onmessage = (event) => {
+        if (this.manuallyDisconnected || this.ws !== ws) return;
         this.handleSocketData(event.data);
       };
 
-      this.ws.onclose = () => {
+      ws.onclose = () => {
+        if (this.connectTimeout) {
+          clearTimeout(this.connectTimeout);
+          this.connectTimeout = null;
+        }
+        if (this.ws !== ws) return;
         const wasConnected = this.connected;
         this.connected = false;
         this.cleanupTimers();
@@ -276,19 +353,20 @@ export class ServerlessSignalingTransport {
           this.emitLocal('disconnect', 'transport close');
         }
         if (this.manuallyDisconnected) return;
-        // Auto-failover to next broker after 3s
+        // Fast failover on never-connected drops; 2.5s backoff if previously connected
+        const delayMs = wasConnected ? 2500 : 400;
         if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
         this.reconnectTimer = setTimeout(() => {
           if (this.manuallyDisconnected) return;
           this.brokerIndex++;
           this.connect();
-        }, 3000);
+        }, delayMs);
       };
 
-      this.ws.onerror = (err) => {
-        if (this.manuallyDisconnected) return;
+      ws.onerror = (err) => {
+        if (this.manuallyDisconnected || this.ws !== ws) return;
         console.warn(`[ServerlessTransport] Broker connection error at ${url}:`, err);
-        this.ws?.close();
+        ws?.close();
       };
     } catch (e) {
       if (this.manuallyDisconnected) return;
@@ -298,36 +376,39 @@ export class ServerlessSignalingTransport {
         if (this.manuallyDisconnected) return;
         this.brokerIndex++;
         this.connect();
-      }, 3000);
+      }, 2000);
     }
   }
 
   sendConnectPacket() {
-    const enc = new TextEncoder();
-    const protocolName = enc.encode('MQTT');
-    const clientIdBytes = enc.encode(this.id);
-    const willTopicBytes = enc.encode(`astra/users/online/${this.id}`);
+    const protocolName = TEXT_ENCODER.encode('MQTT');
+    const clientIdBytes = TEXT_ENCODER.encode(this.id);
+    const willTopicBytes = TEXT_ENCODER.encode(`astra/users/online/${this.id}`);
 
-    const varHeader = [
-      0x00, protocolName.length, ...protocolName,
-      0x04, // MQTT 3.1.1
-      0x26, // Clean session (0x02) + Will Flag (0x04) + Will QoS 0 + Will Retain (0x20)
-      0x00, 0x1E // Keep-alive 30 seconds
-    ];
+    const varHeader = new Uint8Array(2 + protocolName.length + 4);
+    varHeader[0] = 0x00;
+    varHeader[1] = protocolName.length;
+    varHeader.set(protocolName, 2);
+    const flagsOffset = 2 + protocolName.length;
+    varHeader[flagsOffset] = 0x04; // MQTT 3.1.1
+    varHeader[flagsOffset + 1] = 0x26; // Clean session (0x02) + Will Flag (0x04) + Will QoS 0 + Will Retain (0x20)
+    varHeader[flagsOffset + 2] = 0x00;
+    varHeader[flagsOffset + 3] = 0x1E; // Keep-alive 30s
 
-    const payload = [
-      (clientIdBytes.length >> 8) & 0xFF, clientIdBytes.length & 0xFF,
-      ...clientIdBytes,
-      (willTopicBytes.length >> 8) & 0xFF, willTopicBytes.length & 0xFF,
-      ...willTopicBytes,
-      0x00, 0x00 // 0-byte Will payload clears retained user presence on ungraceful disconnect
-    ];
+    const payload = new Uint8Array(2 + clientIdBytes.length + 2 + willTopicBytes.length + 2);
+    let pos = 0;
+    payload[pos++] = (clientIdBytes.length >> 8) & 0xFF;
+    payload[pos++] = clientIdBytes.length & 0xFF;
+    payload.set(clientIdBytes, pos);
+    pos += clientIdBytes.length;
+    payload[pos++] = (willTopicBytes.length >> 8) & 0xFF;
+    payload[pos++] = willTopicBytes.length & 0xFF;
+    payload.set(willTopicBytes, pos);
+    pos += willTopicBytes.length;
+    payload[pos++] = 0x00;
+    payload[pos++] = 0x00;
 
-    const remaining = [...varHeader, ...payload];
-    const remLenBytes = encodeRemainingLength(remaining.length);
-    const packet = new Uint8Array([0x10, ...remLenBytes, ...remaining]);
-
-    this.sendRaw(packet);
+    this.sendRaw(buildMqttPacket(0x10, varHeader, payload));
   }
 
   sendRaw(uint8Array) {
@@ -338,42 +419,32 @@ export class ServerlessSignalingTransport {
 
   publish(topic, messageObj, retain = false) {
     const payloadStr = typeof messageObj === 'string' ? messageObj : JSON.stringify(messageObj);
-    const enc = new TextEncoder();
-    const topicBytes = enc.encode(topic);
-    const payloadBytes = enc.encode(payloadStr);
+    const topicBytes = TEXT_ENCODER.encode(topic);
+    const payloadBytes = TEXT_ENCODER.encode(payloadStr);
 
-    const varHeader = [
-      (topicBytes.length >> 8) & 0xFF, topicBytes.length & 0xFF,
-      ...topicBytes
-    ];
+    const varHeader = new Uint8Array(2 + topicBytes.length);
+    varHeader[0] = (topicBytes.length >> 8) & 0xFF;
+    varHeader[1] = topicBytes.length & 0xFF;
+    varHeader.set(topicBytes, 2);
 
-    const remaining = [...varHeader, ...payloadBytes];
-    const remLenBytes = encodeRemainingLength(remaining.length);
     const headerByte = retain ? 0x31 : 0x30; // QoS 0, optional RETAIN
-    const packet = new Uint8Array([headerByte, ...remLenBytes, ...remaining]);
-
-    this.sendRaw(packet);
+    this.sendRaw(buildMqttPacket(headerByte, varHeader, payloadBytes));
   }
 
   sendSubscribePacket(topic) {
     if (!this.connected) return;
 
-    const enc = new TextEncoder();
-    const topicBytes = enc.encode(topic);
+    const topicBytes = TEXT_ENCODER.encode(topic);
     const packetId = this.nextPacketId++;
 
-    const varHeader = [(packetId >> 8) & 0xFF, packetId & 0xFF];
-    const payload = [
-      (topicBytes.length >> 8) & 0xFF, topicBytes.length & 0xFF,
-      ...topicBytes,
-      0x00 // QoS 0
-    ];
+    const varHeader = new Uint8Array([(packetId >> 8) & 0xFF, packetId & 0xFF]);
+    const payload = new Uint8Array(2 + topicBytes.length + 1);
+    payload[0] = (topicBytes.length >> 8) & 0xFF;
+    payload[1] = topicBytes.length & 0xFF;
+    payload.set(topicBytes, 2);
+    payload[2 + topicBytes.length] = 0x00; // QoS 0
 
-    const remaining = [...varHeader, ...payload];
-    const remLenBytes = encodeRemainingLength(remaining.length);
-    const packet = new Uint8Array([0x82, ...remLenBytes, ...remaining]);
-
-    this.sendRaw(packet);
+    this.sendRaw(buildMqttPacket(0x82, varHeader, payload));
   }
 
   subscribe(topic) {
@@ -388,21 +459,16 @@ export class ServerlessSignalingTransport {
     this.subscriptions.delete(topic);
     if (!this.connected) return;
 
-    const enc = new TextEncoder();
-    const topicBytes = enc.encode(topic);
+    const topicBytes = TEXT_ENCODER.encode(topic);
     const packetId = this.nextPacketId++;
 
-    const varHeader = [(packetId >> 8) & 0xFF, packetId & 0xFF];
-    const payload = [
-      (topicBytes.length >> 8) & 0xFF, topicBytes.length & 0xFF,
-      ...topicBytes
-    ];
+    const varHeader = new Uint8Array([(packetId >> 8) & 0xFF, packetId & 0xFF]);
+    const payload = new Uint8Array(2 + topicBytes.length);
+    payload[0] = (topicBytes.length >> 8) & 0xFF;
+    payload[1] = topicBytes.length & 0xFF;
+    payload.set(topicBytes, 2);
 
-    const remaining = [...varHeader, ...payload];
-    const remLenBytes = encodeRemainingLength(remaining.length);
-    const packet = new Uint8Array([0xA2, ...remLenBytes, ...remaining]);
-
-    this.sendRaw(packet);
+    this.sendRaw(buildMqttPacket(0xA2, varHeader, payload));
   }
 
   handleSocketData(arrayBuffer) {
@@ -427,6 +493,11 @@ export class ServerlessSignalingTransport {
       const returnCode = packet[headerLen + 1];
       if (returnCode === 0) {
         this.connected = true;
+        try {
+          if (typeof localStorage !== 'undefined' && !this.customBrokerUrl) {
+            localStorage.setItem(PREFERRED_BROKER_KEY, this.getBrokerUrl());
+          }
+        } catch {}
         console.log(`[ServerlessTransport] Connected to broker successfully! Peer ID: ${this.id}`);
 
         // Re-subscribe all topics (always send actual SUBSCRIBE packets on connect!)
@@ -449,9 +520,8 @@ export class ServerlessSignalingTransport {
     } else if (packetType === 3) {
       // PUBLISH
       const topicLen = (packet[headerLen] << 8) | packet[headerLen + 1];
-      const dec = new TextDecoder();
-      const topic = dec.decode(packet.slice(headerLen + 2, headerLen + 2 + topicLen));
-      const payloadStr = dec.decode(packet.slice(headerLen + 2 + topicLen, headerLen + remLen));
+      const topic = TEXT_DECODER.decode(packet.subarray(headerLen + 2, headerLen + 2 + topicLen));
+      const payloadStr = TEXT_DECODER.decode(packet.subarray(headerLen + 2 + topicLen, headerLen + remLen));
 
       try {
         const payload = JSON.parse(payloadStr);
@@ -807,7 +877,7 @@ export class ServerlessSignalingTransport {
         const deletedRoomId = data?.roomId || topic.replace('astra/public/rooms/', '');
         if (deletedRoomId && this.knownPublicRooms.has(deletedRoomId)) {
           this.knownPublicRooms.delete(deletedRoomId);
-          this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
+          this.emitPublicRoomsIfChanged();
         }
         return;
       }
@@ -828,7 +898,7 @@ export class ServerlessSignalingTransport {
           createdAt: data.createdAt || existing.createdAt || Date.now(),
           lastAnnounced: Date.now()
         });
-        this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
+        this.emitPublicRoomsIfChanged();
       }
     }
   }
@@ -930,7 +1000,15 @@ export class ServerlessSignalingTransport {
         }
       }
       if (publicListPruned) {
-        this.emitLocal('public-rooms-updated', Array.from(this.knownPublicRooms.values()));
+        this.emitPublicRoomsIfChanged();
+      }
+
+      // Prune expired anti-spam inbound peer timestamp buckets to avoid long-session memory growth
+      const staleRateCutoff = now - RATE_LIMIT_WINDOW_MS * 4;
+      for (const [sid, timestamps] of this.inboundMsgTimestamps.entries()) {
+        if (!timestamps.length || timestamps[timestamps.length - 1] < staleRateCutoff) {
+          this.inboundMsgTimestamps.delete(sid);
+        }
       }
     }, 10000);
   }
@@ -1524,6 +1602,10 @@ export class ServerlessSignalingTransport {
       this._unloadHandler = null;
     }
     this.manuallyDisconnected = true;
+    if (this.connectTimeout) {
+      clearTimeout(this.connectTimeout);
+      this.connectTimeout = null;
+    }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

@@ -163,10 +163,14 @@ export default function ChatArea({
     }
   };
 
-  // Selection handlers
-  const handleToggleSelect = (msg) => {
+  // Selection handlers (memoized so typing doesn't re-render MessageBubble items)
+  const handlePreviewImage = React.useCallback((img) => {
+    setPreviewImage(img);
+  }, []);
+
+  const handleToggleSelect = React.useCallback((msg) => {
     setSelectedMessage((prev) => (prev?.id === msg.id ? null : msg));
-  };
+  }, []);
 
   const handleCopySelected = async () => {
     if (!selectedMessage?.plaintext) return;
@@ -195,7 +199,7 @@ export default function ChatArea({
   };
 
   // Editing handlers
-  const handleStartEdit = (msg) => {
+  const handleStartEdit = React.useCallback((msg) => {
     setEditingMessage(msg);
     setInputText(msg.plaintext || '');
     setReplyingTo(null);
@@ -203,7 +207,7 @@ export default function ChatArea({
     if (textareaRef.current) {
       textareaRef.current.focus();
     }
-  };
+  }, []);
 
   // Handle P2P File selection with 1 GB limit enforcement
   const handleFileSelected = (e) => {
@@ -696,7 +700,7 @@ export default function ChatArea({
     }
   };
 
-  const handleReplyMessage = (msg) => {
+  const handleReplyMessage = React.useCallback((msg) => {
     setReplyingTo({
       id: msg.id,
       sender: msg.sender,
@@ -705,7 +709,7 @@ export default function ChatArea({
     if (textareaRef.current) {
       textareaRef.current.focus();
     }
-  };
+  }, []);
 
   // If no room is selected, show empty state (hidden on mobile, visible on desktop)
   if (!room) {
@@ -1185,7 +1189,7 @@ export default function ChatArea({
                 isSelected={selectedMessage?.id === msg.id}
                 searchQuery={normalizedSearchQuery ? searchQuery.trim() : ''}
                 isActiveSearchMatch={Boolean(normalizedSearchQuery && activeSearchMatchId === msg.id)}
-                onPreviewImage={(img) => setPreviewImage(img)}
+                onPreviewImage={handlePreviewImage}
                 onToggleSelect={handleToggleSelect}
                 onReply={handleReplyMessage}
                 onEdit={handleStartEdit}

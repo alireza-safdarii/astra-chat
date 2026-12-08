@@ -64,6 +64,31 @@ export function useP2PFileTransfer({ socket, username, addToast }) {
   // Set of finalized transfer IDs to strictly prevent duplicate downloads
   const finalizedTransfersRef = useRef(new Set());
 
+  // Track created ObjectURLs so completed blobs can be freed on cancel or unmount
+  const objectUrlsRef = useRef(new Map());
+
+  const revokeTransferUrl = useCallback((transferId) => {
+    const existingUrl = objectUrlsRef.current.get(transferId);
+    if (existingUrl) {
+      try {
+        URL.revokeObjectURL(existingUrl);
+      } catch {}
+      objectUrlsRef.current.delete(transferId);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const url of objectUrlsRef.current.values()) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {}
+      }
+      objectUrlsRef.current.clear();
+      filesRef.current.clear();
+    };
+  }, []);
+
   // Update transfer state both in ref (instant synchronous) and state (for React re-render)
   const updateTransfer = useCallback((transferId, partial) => {
     const existing = transfersRef.current[transferId] || {};
@@ -586,7 +611,9 @@ export function useP2PFileTransfer({ socket, username, addToast }) {
 
     try {
       const blob = new Blob(chunks, { type: fileMeta.type || 'application/octet-stream' });
+      revokeTransferUrl(transferId);
       const downloadUrl = URL.createObjectURL(blob);
+      objectUrlsRef.current.set(transferId, downloadUrl);
 
       updateTransfer(transferId, {
         status: 'completed',
@@ -594,8 +621,7 @@ export function useP2PFileTransfer({ socket, username, addToast }) {
         transferredBytes: fileMeta.size,
         speed: 0,
         etaSeconds: 0,
-        downloadUrl,
-        blob
+        downloadUrl
       });
 
       console.log(`[P2P Receiver] File "${fileMeta.name}" successfully reassembled.`);
@@ -682,9 +708,10 @@ export function useP2PFileTransfer({ socket, username, addToast }) {
       });
 
       filesRef.current.delete(transferId);
+      revokeTransferUrl(transferId);
       cleanupConnection(transferId);
     },
-    [socket, updateTransfer, cleanupConnection]
+    [socket, updateTransfer, cleanupConnection, revokeTransferUrl]
   );
 
   // ----------------------------------------------------

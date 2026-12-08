@@ -1,4 +1,7 @@
-const CACHE_VERSION = 'astra-pwa-v2';
+const CACHE_VERSION = 'astra-pwa-v3';
+const MAX_RUNTIME_CACHE_ENTRIES = 40;
+const NAV_NETWORK_TIMEOUT_MS = 2000;
+
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
@@ -7,6 +10,23 @@ const APP_SHELL_ASSETS = [
   './icon-512.png',
   './pwa-icon.svg'
 ];
+
+async function trimRuntimeCache(cache) {
+  try {
+    const keys = await cache.keys();
+    if (keys.length <= MAX_RUNTIME_CACHE_ENTRIES) return;
+    const excess = keys.length - MAX_RUNTIME_CACHE_ENTRIES;
+    for (let i = 0; i < excess; i++) {
+      const req = keys[i];
+      const url = new URL(req.url);
+      // Never evict core app shell files
+      if (url.pathname === '/' || url.pathname.endsWith('/index.html') || url.pathname.endsWith('.webmanifest')) {
+        continue;
+      }
+      await cache.delete(req);
+    }
+  } catch {}
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -36,23 +56,39 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.includes('/api/') || url.pathname.includes('/socket.io')) return;
 
-  // Navigation HTML: Network-first so latest bundle builds apply cleanly, fallback offline to app shell
+  // Navigation HTML: Network-first with a 2s stall timeout fallback to cached app shell
+  // Prevents stalled/throttled mobile connections from blocking startup while updating cache cleanly
   if (request.mode === 'navigate') {
-    event.respondWith(
-      fetch(request)
+    event.respondWith((async () => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), NAV_NETWORK_TIMEOUT_MS);
+
+      const networkPromise = fetch(request, { signal: controller.signal })
         .then((response) => {
+          clearTimeout(timeoutId);
           if (response && response.status === 200) {
             const copy = response.clone();
             caches.open(CACHE_VERSION).then((cache) => cache.put('./index.html', copy)).catch(() => {});
           }
           return response;
         })
-        .catch(() => caches.match('./index.html'))
-    );
+        .catch(() => {
+          clearTimeout(timeoutId);
+          return null;
+        });
+
+      const cachedShell = await caches.match('./index.html');
+      const netRes = await networkPromise;
+      if (netRes) return netRes;
+      if (cachedShell) return cachedShell;
+
+      // First visit without cache & slow network: fall back to normal fetch
+      return fetch(request);
+    })());
     return;
   }
 
-  // Static Vite hashed assets (/assets/*) and local icons: Cache-first with background refresh
+  // Static Vite hashed assets (/assets/*) and local icons: Cache-first with bounded cache cleanup
   const isStaticAsset =
     url.pathname.includes('/assets/') ||
     url.pathname.endsWith('.png') ||
@@ -66,7 +102,12 @@ self.addEventListener('fetch', (event) => {
         return fetch(request).then((response) => {
           if (response && response.status === 200 && response.type === 'basic') {
             const copy = response.clone();
-            caches.open(CACHE_VERSION).then((cache) => cache.put(request, copy)).catch(() => {});
+            caches.open(CACHE_VERSION)
+              .then(async (cache) => {
+                await cache.put(request, copy);
+                await trimRuntimeCache(cache);
+              })
+              .catch(() => {});
           }
           return response;
         });

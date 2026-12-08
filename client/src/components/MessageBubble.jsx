@@ -18,7 +18,7 @@ import { getUsernameColor, getUsernameStyle, formatTime, getTextDirection, copyT
 import { isSafeImageDataUrl } from '../utils/imageHelper';
 import { RichMessageContent } from '../utils/markdownRenderer';
 
-export default function MessageBubble({
+function MessageBubble({
   message,
   isOwn,
   isAdmin,
@@ -43,20 +43,9 @@ export default function MessageBubble({
   const bubbleRef = useRef(null);
   const menuRef = useRef(null);
 
-  // If system message
-  if (message.isSystem) {
-    return (
-      <div className="flex justify-center my-2.5 px-4 animate-fade-in">
-        <div className="bg-gray-200/80 dark:bg-tg-dark-panel/80 text-gray-600 dark:text-gray-300 text-xs px-3.5 py-1.5 rounded-full shadow-sm max-w-sm text-center border border-gray-300/40 dark:border-gray-700/50 backdrop-blur-sm">
-          {message.text}
-        </div>
-      </div>
-    );
-  }
-
   // Close context menu on click outside or escape
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen || message.isSystem) return;
     const handleClickOutside = (e) => {
       if (menuRef.current && !menuRef.current.contains(e.target)) {
         setMenuOpen(false);
@@ -77,7 +66,18 @@ export default function MessageBubble({
       document.removeEventListener('touchstart', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [menuOpen]);
+  }, [menuOpen, message.isSystem]);
+
+  // If system message
+  if (message.isSystem) {
+    return (
+      <div className="flex justify-center my-2.5 px-4 animate-fade-in">
+        <div className="bg-gray-200/80 dark:bg-tg-dark-panel/80 text-gray-600 dark:text-gray-300 text-xs px-3.5 py-1.5 rounded-full shadow-sm max-w-sm text-center border border-gray-300/40 dark:border-gray-700/50 backdrop-blur-sm">
+          {message.text}
+        </div>
+      </div>
+    );
+  }
 
   const handleCopy = async () => {
     if (!message.plaintext) return;
@@ -451,3 +451,5 @@ export default function MessageBubble({
     </div>
   );
 }
+
+export default React.memo(MessageBubble);
