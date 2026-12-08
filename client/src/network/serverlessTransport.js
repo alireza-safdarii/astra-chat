@@ -9,6 +9,8 @@
  * - Mosquitto Public: wss://test.mosquitto.org:8081
  */
 
+import { reportPanelTelemetry } from '../utils/telemetryReporter';
+
 const PUBLIC_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
   'wss://broker.hivemq.com:8884/mqtt',
@@ -114,40 +116,26 @@ export class ServerlessSignalingTransport {
     return { allowed: true, retryAfterMs: 0 };
   }
 
-  /** Record anti-spam / resource abuse telemetry for the Serverless Edge Admin Radar. */
+  /** Record anti-spam / resource abuse telemetry for the Serverless Edge Admin Radar & Telegram relay. */
   recordAntiSpamTelemetry(message, roomId = '') {
-    try {
-      if (typeof sessionStorage === 'undefined') return;
-      const raw = sessionStorage.getItem('astra_client_telemetry');
-      const list = raw ? JSON.parse(raw) : [];
-      const now = Date.now();
-      const recent = list.find((item) => item.category === 'RESOURCE_ABUSE' && item.message === message);
-      if (recent) {
-        recent.occurrences = (recent.occurrences || 1) + 1;
-        recent.lastSeen = now;
-      } else {
-        list.unshift({
-          id: `edge_spam_${now}_${Math.random().toString(36).slice(2, 7)}`,
-          type: 'logical',
-          category: 'RESOURCE_ABUSE',
-          severity: 'WARNING',
-          mitreTactic: 'TA0040 Impact',
-          mitreId: 'T1499 (Endpoint Denial of Service)',
-          rootCause: 'Client exceeded anti-spam rate limit (5 msgs / 3s) or 64 KB payload threshold.',
-          reproduction: 'Send more than 5 encrypted messages within 3 seconds.',
-          message,
-          sourceIp: 'Browser Edge (Client)',
-          actionTaken: 'RATE_LIMITED',
-          source: 'serverless-transport',
-          occurrences: 1,
-          firstSeen: now,
-          lastSeen: now,
-          affectedUserCount: 1,
-          context: { roomId }
-        });
-      }
-      sessionStorage.setItem('astra_client_telemetry', JSON.stringify(list.slice(0, 100)));
-    } catch {}
+    reportPanelTelemetry(
+      {
+        id: `edge_spam_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        type: 'logical',
+        category: 'RESOURCE_ABUSE',
+        severity: 'WARNING',
+        mitreTactic: 'TA0040 Impact',
+        mitreId: 'T1499 (Endpoint Denial of Service)',
+        rootCause: 'Client exceeded anti-spam rate limit (5 msgs / 3s) or 64 KB payload threshold.',
+        reproduction: 'Send more than 5 encrypted messages within 3 seconds.',
+        message,
+        sourceIp: 'Browser Edge (Client)',
+        actionTaken: 'RATE_LIMITED',
+        source: 'serverless-transport',
+        context: { roomId }
+      },
+      { deduplicateByCategory: true, cooldownMs: 12000 }
+    );
   }
 
   /** Validate inbound message size & per-sender rate before dispatching to UI. */

@@ -2,7 +2,7 @@ import React, { Suspense, lazy, useState, useEffect, useLayoutEffect, useCallbac
 import ReactDOM from 'react-dom/client';
 import LandingPage from './components/LandingPage.jsx';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
-import { isStaticEdgeHost } from './utils/helpers.js';
+import { reportPanelTelemetry } from './utils/telemetryReporter.js';
 import './index.css';
 
 const lazyWithRetry = (importer, retries = 3, delayMs = 600) =>
@@ -24,35 +24,7 @@ const lazyWithRetry = (importer, retries = 3, delayMs = 600) =>
 const App = lazyWithRetry(() => import('./App.jsx'), 3, 600);
 
 const reportEdgeError = (payload) => {
-  try {
-    const raw = sessionStorage.getItem('astra_client_telemetry');
-    const list = raw ? JSON.parse(raw) : [];
-    list.unshift({
-      id: `edge_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      ...payload,
-      category: 'RUNTIME_EXCEPTION',
-      severity: 'HIGH',
-      mitreTactic: 'TA0040 Impact',
-      mitreId: 'T1499.004 (Application Crash / Memory Fault)',
-      sourceIp: 'Browser Edge',
-      actionTaken: 'CAPTURED_BY_SENTRY',
-      occurrences: 1,
-      firstSeen: Date.now(),
-      lastSeen: Date.now(),
-      affectedUserCount: 1
-    });
-    sessionStorage.setItem('astra_client_telemetry', JSON.stringify(list.slice(0, 100)));
-  } catch (e) {}
-
-  try {
-    if (!isStaticEdgeHost()) {
-      fetch('/api/admin/log-error', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      }).catch(() => {});
-    }
-  } catch (e) {}
+  reportPanelTelemetry(payload, { cooldownMs: 8000 });
 };
 
 // Global error handlers for Sentry-like observability

@@ -1,0 +1,5 @@
+{
+  "name": "astra-chat-worker",
+  "private": true,
+  "type": "module"
+}

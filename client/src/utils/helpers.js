@@ -254,6 +254,24 @@ export function isStaticEdgeHost() {
   return false;
 }
 
+const NO_TELEMETRY_BACKEND_SUFFIXES = [
+  '.github.io',
+  '.pages.dev',
+  '.netlify.app',
+  '.vercel.app',
+];
+
+/**
+ * Determine whether the current origin exposes `/api/admin/log-error`
+ * (Cloudflare Worker edge API on custom/workers domain or self-hosted Express server).
+ */
+export function canReportTelemetryEndpoint() {
+  if (typeof window === 'undefined') return false;
+  if (window.location.protocol === 'file:') return false;
+  const host = (window.location.hostname || '').toLowerCase();
+  return !NO_TELEMETRY_BACKEND_SUFFIXES.some((suffix) => host.endsWith(suffix));
+}
+
 /**
  * Check whether an HTTP response advertises a JSON payload (prevents SPA HTML 200 fallbacks from breaking API detection).
  */

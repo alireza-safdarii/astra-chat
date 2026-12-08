@@ -7,6 +7,7 @@ const { Server } = require('socket.io');
 const RoomManager = require('./roomManager');
 const { PORT, HOST, CORS_ORIGIN } = require('./config');
 const { createPuzzleChallenge, verifyPuzzleSolution, consumeVerificationToken, verifySessionToken } = require('./puzzleCaptcha');
+const { sendTelegramAlert, sanitizeText, sanitizeUrl } = require('../../shared/telegramNotifier');
 
 const app = express();
 const server = http.createServer(app);
@@ -182,10 +183,68 @@ function classifySecurityEvent(message, type, context = {}) {
   };
 }
 
+const telegramForwardCooldowns = new Map();
+
+function forwardErrorToTelegram(eventPayload, classification, context = {}, userId = null) {
+  const botToken = process.env.TELEGRAM_BOT_TOKEN;
+  const chatId = process.env.TELEGRAM_CHAT_ID;
+  if (!botToken || !chatId) return;
+
+  const now = Date.now();
+  const severity = String(classification?.severity || 'INFO').toUpperCase();
+  const cooldownMs =
+    classification?.category === 'DECEPTION_HONEYPOT'
+      ? 0
+      : classification?.category === 'AUTH_VIOLATION'
+        ? 2000
+        : 15000;
+
+  const sigKey = `${eventPayload.source}:${eventPayload.type}:${classification?.category}:${eventPayload.msgHash}`;
+  const lastAt = telegramForwardCooldowns.get(sigKey) || 0;
+  if (cooldownMs > 0 && now - lastAt < cooldownMs) return;
+
+  if (telegramForwardCooldowns.size > 300) {
+    telegramForwardCooldowns.clear();
+  }
+  telegramForwardCooldowns.set(sigKey, now);
+
+  sendTelegramAlert(
+    {
+      botToken,
+      chatId,
+      expectedTokenSha256: process.env.TELEGRAM_TOKEN_SHA256 || ''
+    },
+    {
+      type: eventPayload.type,
+      category: classification?.category,
+      severity,
+      mitreTactic: classification?.mitreTactic,
+      mitreId: classification?.mitreId,
+      actionTaken: context?.actionTaken || (classification?.category === 'DECEPTION_HONEYPOT' ? 'DIVERTED_TO_HONEYPOT' : 'LOGGED'),
+      message: eventPayload.message,
+      stack: eventPayload.stack,
+      source: eventPayload.source,
+      context,
+      userId
+    },
+    {
+      runtime: 'node-express',
+      host: context?.host || '',
+      clientIp: context?.ip || ''
+    }
+  ).catch(() => {});
+}
+
 function logAdminError({ type = 'handled', message = '', stack = '', source = 'client', context = {}, userId = null }) {
-  const normalizedMsg = String(message || 'Unknown error').slice(0, 500);
+  const safeContext = context && typeof context === 'object' ? { ...context } : {};
+  if (safeContext.url) {
+    safeContext.url = sanitizeUrl(safeContext.url);
+  }
+  const normalizedMsg = sanitizeText(message || 'Unknown error', 500);
+  const safeStack = stack ? sanitizeText(stack, 2000) : '';
   const msgHash = crypto.createHash('sha256').update(normalizedMsg).digest('hex');
   const now = Date.now();
+  const classification = classifySecurityEvent(normalizedMsg, type, safeContext);
 
   const existing = adminErrorLogs.find((e) => e.msgHash === msgHash && e.type === type && e.source === source);
 
@@ -196,30 +255,29 @@ function logAdminError({ type = 'handled', message = '', stack = '', source = 'c
     const currentData = decryptLogPayload(existing);
     const affectedSet = new Set(currentData.affectedUsers || []);
     if (userId) affectedSet.add(userId);
-    const updatedContext = { ...(currentData.context || {}), ...(context || {}) };
+    const updatedContext = { ...(currentData.context || {}), ...safeContext };
 
     existing.encrypted = encryptLogPayload({
       message: normalizedMsg,
-      stack: stack ? String(stack).slice(0, 2000) : (currentData.stack || ''),
-      sourceIp: context.ip || currentData.sourceIp || '127.0.0.1',
-      userAgent: context.userAgent || currentData.userAgent || 'Unknown Agent',
-      actionTaken: context.actionTaken || currentData.actionTaken || 'DEFENDED',
+      stack: safeStack || (currentData.stack || ''),
+      sourceIp: safeContext.ip || currentData.sourceIp || '127.0.0.1',
+      userAgent: safeContext.userAgent || currentData.userAgent || 'Unknown Agent',
+      actionTaken: safeContext.actionTaken || currentData.actionTaken || 'DEFENDED',
       rootCause: currentData.rootCause,
       reproduction: currentData.reproduction,
       context: updatedContext,
       affectedUsers: Array.from(affectedSet)
     });
   } else {
-    const classification = classifySecurityEvent(normalizedMsg, type, context);
     const sensitivePayload = {
       message: normalizedMsg,
-      stack: stack ? String(stack).slice(0, 2000) : '',
-      sourceIp: context.ip || '127.0.0.1',
-      userAgent: context.userAgent || 'Unknown Agent',
-      actionTaken: context.actionTaken || (classification.category === 'DECEPTION_HONEYPOT' ? 'DIVERTED_TO_HONEYPOT' : 'REJECTED_401'),
+      stack: safeStack,
+      sourceIp: safeContext.ip || '127.0.0.1',
+      userAgent: safeContext.userAgent || 'Unknown Agent',
+      actionTaken: safeContext.actionTaken || (classification.category === 'DECEPTION_HONEYPOT' ? 'DIVERTED_TO_HONEYPOT' : 'REJECTED_401'),
       rootCause: classification.rootCause,
       reproduction: classification.reproduction,
-      context: context || {},
+      context: safeContext,
       affectedUsers: userId ? [userId] : []
     };
 
@@ -247,6 +305,13 @@ function logAdminError({ type = 'handled', message = '', stack = '', source = 'c
       adminErrorLogs.pop();
     }
   }
+
+  forwardErrorToTelegram(
+    { type, message: normalizedMsg, stack: safeStack, source, msgHash },
+    classification,
+    safeContext,
+    userId
+  );
 }
 
 // Log server-level unhandled exceptions
@@ -334,13 +399,23 @@ app.post('/api/admin/change-password', (req, res) => {
 // Admin Log Error (from client)
 app.post('/api/admin/log-error', (req, res) => {
   try {
-    const { type, message, stack, source, context, userId } = req.body;
+    const { type, message, stack, source, context, userId, actionTaken } = req.body || {};
+    if (!message) {
+      return res.status(400).json({ error: 'MISSING_MESSAGE' });
+    }
+    const mergedContext = {
+      ...(context && typeof context === 'object' ? context : {}),
+      ip: getClientIp(req),
+      userAgent: req.headers['user-agent'] || 'Unknown Agent',
+      host: req.headers.host || '',
+      ...(actionTaken ? { actionTaken } : {})
+    };
     logAdminError({
       type: type || 'handled',
       message,
       stack,
       source: source || 'client',
-      context,
+      context: mergedContext,
       userId
     });
     res.json({ success: true });

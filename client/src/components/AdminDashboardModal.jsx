@@ -34,6 +34,7 @@ import {
 } from 'lucide-react';
 import CryptoJS from 'crypto-js';
 import { formatTime, getFieldBorderClass, copyToClipboard, isStaticEdgeHost, isJsonResponse } from '../utils/helpers';
+import { reportPanelTelemetry } from '../utils/telemetryReporter';
 
 const DEFAULT_SERVERLESS_HASH = CryptoJS.SHA256('Astra123!@#').toString();
 
@@ -57,33 +58,28 @@ const getClientTelemetry = () => {
 };
 
 const recordClientTelemetry = (entry) => {
-  try {
-    const list = getClientTelemetry();
-    const newEntry = {
-      id: `edge_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      type: entry.type || 'logical',
+  const cooldownMs =
+    entry?.category === 'DECEPTION_HONEYPOT'
+      ? 0
+      : entry?.category === 'AUTH_VIOLATION'
+        ? 1500
+        : 6000;
+  return reportPanelTelemetry(
+    {
       category: entry.category || 'AUTH_VIOLATION',
       severity: entry.severity || 'HIGH',
       mitreTactic: entry.mitreTactic || 'TA0001 Initial Access',
       mitreId: entry.mitreId || 'T1078 (Valid Accounts / Password Guessing)',
       rootCause: entry.rootCause || 'Invalid administrative credential submitted in Serverless Edge portal.',
       reproduction: entry.reproduction || 'Open #astravistababy and submit invalid credentials.',
-      message: entry.message,
-      sourceIp: 'Browser Edge (Client)',
-      userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : 'Browser',
       actionTaken: entry.actionTaken || 'REJECTED_401',
       source: entry.source || 'client-edge',
-      occurrences: 1,
-      firstSeen: Date.now(),
-      lastSeen: Date.now(),
-      affectedUserCount: 1,
       isEncryptedOnServer: true,
       encryptionAlgorithm: 'AES-256-GCM (Browser Edge Vault)',
-      stack: entry.stack || ''
-    };
-    list.unshift(newEntry);
-    sessionStorage.setItem('astra_client_telemetry', JSON.stringify(list.slice(0, 100)));
-  } catch {}
+      ...entry
+    },
+    { cooldownMs }
+  );
 };
 
 const buildServerlessDashboardData = ({

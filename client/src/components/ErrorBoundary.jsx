@@ -1,5 +1,5 @@
 import React from 'react';
-import { isStaticEdgeHost } from '../utils/helpers';
+import { reportPanelTelemetry } from '../utils/telemetryReporter';
 
 export default class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -15,51 +15,24 @@ export default class ErrorBoundary extends React.Component {
     this.setState({ errorInfo });
     console.error('[Astra Crash Caught by ErrorBoundary]:', error, errorInfo);
 
-    const errPayload = {
-      id: `crash_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      type: 'unhandled',
-      category: 'RUNTIME_EXCEPTION',
-      severity: 'HIGH',
-      mitreTactic: 'TA0040 Impact',
-      mitreId: 'T1499.004 (Application Crash / Memory Fault)',
-      rootCause: 'Unhandled React component render exception caught by ErrorBoundary.',
-      reproduction: 'Inspect stack trace in incident details.',
-      message: error?.message || 'React Render Crash',
-      stack: error?.stack || errorInfo?.componentStack || '',
-      source: 'client-react',
-      sourceIp: 'Browser Edge',
-      userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : 'Browser',
-      actionTaken: 'ISOLATED_BY_BOUNDARY',
-      occurrences: 1,
-      firstSeen: Date.now(),
-      lastSeen: Date.now(),
-      affectedUserCount: 1
-    };
-
-    // Always store in client edge telemetry
-    try {
-      const raw = sessionStorage.getItem('astra_client_telemetry');
-      const list = raw ? JSON.parse(raw) : [];
-      list.unshift(errPayload);
-      sessionStorage.setItem('astra_client_telemetry', JSON.stringify(list.slice(0, 100)));
-    } catch (e) {}
-
-    // Report unhandled React error to server if available
-    try {
-      if (!isStaticEdgeHost()) {
-        fetch('/api/admin/log-error', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            type: 'unhandled',
-            message: errPayload.message,
-            stack: errPayload.stack,
-            source: 'client-react',
-            context: { componentStack: errorInfo?.componentStack }
-          })
-        }).catch(() => {});
-      }
-    } catch (e) {}
+    reportPanelTelemetry(
+      {
+        id: `crash_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        type: 'unhandled',
+        category: 'RUNTIME_EXCEPTION',
+        severity: 'HIGH',
+        mitreTactic: 'TA0040 Impact',
+        mitreId: 'T1499.004 (Application Crash / Memory Fault)',
+        rootCause: 'Unhandled React component render exception caught by ErrorBoundary.',
+        reproduction: 'Inspect stack trace in incident details.',
+        message: error?.message || 'React Render Crash',
+        stack: error?.stack || errorInfo?.componentStack || '',
+        source: 'client-react',
+        actionTaken: 'ISOLATED_BY_BOUNDARY',
+        context: { componentStack: errorInfo?.componentStack }
+      },
+      { cooldownMs: 4000 }
+    );
   }
 
   handleReload = () => {
