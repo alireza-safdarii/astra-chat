@@ -111,6 +111,8 @@ export class ServerlessSignalingTransport {
     this.connected = false;
     this.manuallyDisconnected = false;
     this.reconnectTimer = null;
+    this.connectTimeout = null;
+    this.consecutiveDrops = 0;
     this.isServerless = true;
     this.eventListeners = new Map(); // event -> Set(callbacks)
     this.subscriptions = new Set();
@@ -505,11 +507,17 @@ export class ServerlessSignalingTransport {
       ws.binaryType = 'arraybuffer';
       this.ws = ws;
 
-      // Fail over quickly if a broker TLS/WebSocket handshake hangs on restricted networks
+      // Fail over quickly if WebSocket or MQTT CONNACK hangs on restricted networks
       this.connectTimeout = setTimeout(() => {
         this.connectTimeout = null;
-        if (this.manuallyDisconnected || this.ws !== ws || ws.readyState !== WebSocket.CONNECTING) return;
-        console.warn(`[ServerlessTransport] Broker connect timeout after ${WS_CONNECT_TIMEOUT_MS}ms at ${url}; trying next broker...`);
+        if (
+          this.manuallyDisconnected ||
+          this.ws !== ws ||
+          (this.connected && ws.readyState === WebSocket.OPEN)
+        ) {
+          return;
+        }
+        console.warn(`[ServerlessTransport] Broker connect/CONNACK timeout after ${WS_CONNECT_TIMEOUT_MS}ms at ${url}; trying next broker...`);
         try {
           ws.onclose = null;
           ws.onerror = null;
@@ -521,11 +529,11 @@ export class ServerlessSignalingTransport {
       }, WS_CONNECT_TIMEOUT_MS);
 
       ws.onopen = () => {
-        if (this.connectTimeout) {
-          clearTimeout(this.connectTimeout);
-          this.connectTimeout = null;
-        }
         if (this.manuallyDisconnected || this.ws !== ws) {
+          if (this.connectTimeout) {
+            clearTimeout(this.connectTimeout);
+            this.connectTimeout = null;
+          }
           ws?.close();
           return;
         }
@@ -550,8 +558,11 @@ export class ServerlessSignalingTransport {
           this.emitLocal('disconnect', 'transport close');
         }
         if (this.manuallyDisconnected) return;
-        // Fast failover on never-connected drops; 2.5s backoff if previously connected
-        const delayMs = wasConnected ? 2500 : 400;
+        // Fast initial recovery on transient drops; cap exponential backoff at 2.5s
+        const delayMs = wasConnected
+          ? Math.min(2500, 400 * Math.pow(2, this.consecutiveDrops || 0))
+          : 400;
+        this.consecutiveDrops = Math.min(4, (this.consecutiveDrops || 0) + 1);
         if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
         this.reconnectTimer = setTimeout(() => {
           if (this.manuallyDisconnected) return;
@@ -669,7 +680,7 @@ export class ServerlessSignalingTransport {
       const totalLen = 1 + bytesRead + remLen;
       if (offset + totalLen > buf.length) break;
 
-      const packet = buf.slice(offset, offset + totalLen);
+      const packet = buf.subarray(offset, offset + totalLen);
       this.handlePacket(packetType, packet, 1 + bytesRead, remLen);
       offset += totalLen;
     }
@@ -678,9 +689,14 @@ export class ServerlessSignalingTransport {
   handlePacket(packetType, packet, headerLen, remLen) {
     if (packetType === 2) {
       // CONNACK
+      if (this.connectTimeout) {
+        clearTimeout(this.connectTimeout);
+        this.connectTimeout = null;
+      }
       const returnCode = packet[headerLen + 1];
       if (returnCode === 0) {
         this.connected = true;
+        this.consecutiveDrops = 0;
         try {
           if (typeof localStorage !== 'undefined' && !this.customBrokerUrl) {
             localStorage.setItem(PREFERRED_BROKER_KEY, this.getBrokerUrl());
@@ -703,6 +719,9 @@ export class ServerlessSignalingTransport {
         this.emitLocal('connect');
       } else {
         console.warn(`[ServerlessTransport] Broker connection refused with code: ${returnCode}`);
+        try {
+          this.ws?.close();
+        } catch {}
       }
     } else if (packetType === 3) {
       // PUBLISH

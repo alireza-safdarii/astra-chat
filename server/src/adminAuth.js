@@ -1,6 +1,9 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { promisify } = require('util');
+
+const pbkdf2Async = promisify(crypto.pbkdf2);
 
 const AUTH_FILE = path.join(__dirname, '../admin_auth.json');
 const DEFAULT_PASS = 'Astra123!@#';
@@ -22,25 +25,47 @@ function generateSalt() {
   return crypto.randomBytes(32).toString('hex');
 }
 
-function hashPassword(password, salt = generateSalt()) {
-  const hash = crypto.pbkdf2Sync(password, salt, ITERATIONS, KEYLEN, DIGEST).toString('hex');
+function buildAuthRecord(hashHex, salt) {
   return {
     algo: 'pbkdf2-sha512',
     iterations: ITERATIONS,
     keylen: KEYLEN,
     salt,
-    hash,
+    hash: hashHex,
     updatedAt: Date.now()
   };
+}
+
+function timingSafeHexEqual(derivedHex, expectedHash) {
+  const a = Buffer.from(derivedHex, 'hex');
+  const b = Buffer.from(expectedHash, 'hex');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function hashPassword(password, salt = generateSalt()) {
+  const hash = crypto.pbkdf2Sync(password, salt, ITERATIONS, KEYLEN, DIGEST).toString('hex');
+  return buildAuthRecord(hash, salt);
+}
+
+async function hashPasswordAsync(password, salt = generateSalt()) {
+  const buf = await pbkdf2Async(password, salt, ITERATIONS, KEYLEN, DIGEST);
+  return buildAuthRecord(buf.toString('hex'), salt);
 }
 
 function verifyPassword(password, salt, expectedHash) {
   try {
     const derived = crypto.pbkdf2Sync(password, salt, ITERATIONS, KEYLEN, DIGEST).toString('hex');
-    const a = Buffer.from(derived, 'hex');
-    const b = Buffer.from(expectedHash, 'hex');
-    if (a.length !== b.length) return false;
-    return crypto.timingSafeEqual(a, b);
+    return timingSafeHexEqual(derived, expectedHash);
+  } catch (e) {
+    return false;
+  }
+}
+
+async function verifyPasswordAsync(password, salt, expectedHash) {
+  try {
+    const buf = await pbkdf2Async(password, salt, ITERATIONS, KEYLEN, DIGEST);
+    return timingSafeHexEqual(buf.toString('hex'), expectedHash);
   } catch (e) {
     return false;
   }
@@ -92,38 +117,45 @@ function cleanExpiredTokens() {
   }
 }
 
+function isActiveSessionToken(trimmedKey) {
+  cleanExpiredTokens();
+  return activeSessionTokens.has(trimmedKey);
+}
+
 /**
- * Validates either a raw master password OR an active session token
+ * Validates either a raw master password OR an active session token (sync)
  */
 function checkAdminKey(providedKey) {
   if (!providedKey || typeof providedKey !== 'string') return false;
   const trimmed = providedKey.trim();
 
-  // 1. Fast-path check: Is it an active session token?
-  cleanExpiredTokens();
-  if (activeSessionTokens.has(trimmed)) {
+  if (isActiveSessionToken(trimmed)) {
     return true;
   }
 
-  // 2. Strong PBKDF2-SHA-512 check against stored hash
   const auth = loadAuthRecord();
-  if (verifyPassword(trimmed, auth.salt, auth.hash)) {
-    return true;
-  }
-
-  return false;
+  return verifyPassword(trimmed, auth.salt, auth.hash);
 }
 
 /**
- * Authenticates login without blocking the input field.
- * Tracks failed attempts; after 10 failed attempts, sends user to the Honeypot Fake Troll Page!
+ * Non-blocking async version of checkAdminKey (offloads PBKDF2-SHA-512 to libuv threadpool)
  */
-function loginAdmin(key, clientIdentifier = 'local') {
+async function checkAdminKeyAsync(providedKey) {
+  if (!providedKey || typeof providedKey !== 'string') return false;
+  const trimmed = providedKey.trim();
+
+  if (isActiveSessionToken(trimmed)) {
+    return true;
+  }
+
+  const auth = loadAuthRecord();
+  return verifyPasswordAsync(trimmed, auth.salt, auth.hash);
+}
+
+function buildLoginOutcome(clientIdentifier, isValid) {
   const record = intruderTracker.get(clientIdentifier) || { count: 0, isTroll: false, lastAttempt: 0 };
-  const isValid = checkAdminKey(key);
 
   if (isValid) {
-    // Legitimate admin login: reset intruder tracking and issue session token
     intruderTracker.delete(clientIdentifier);
     const token = createSessionToken();
     return {
@@ -134,11 +166,9 @@ function loginAdmin(key, clientIdentifier = 'local') {
     };
   }
 
-  // Wrong password: increment failure counter
   record.count++;
   record.lastAttempt = Date.now();
 
-  // If 10 or more failed attempts, trigger honeypot troll page
   if (record.count >= TROLL_THRESHOLD) {
     record.isTroll = true;
     intruderTracker.set(clientIdentifier, record);
@@ -159,21 +189,19 @@ function loginAdmin(key, clientIdentifier = 'local') {
 }
 
 /**
- * Changes admin password and persists new PBKDF2-SHA-512 hash
+ * Authenticates login without blocking the input field.
+ * Tracks failed attempts; after 10 failed attempts, sends user to the Honeypot Fake Troll Page!
  */
-function updateAdminPassword(currentKey, newKey) {
-  if (!checkAdminKey(currentKey)) {
-    return { success: false, message: 'Current master password is incorrect.' };
-  }
+function loginAdmin(key, clientIdentifier = 'local') {
+  return buildLoginOutcome(clientIdentifier, checkAdminKey(key));
+}
 
-  if (!newKey || typeof newKey !== 'string' || newKey.length < 6) {
-    return { success: false, message: 'New password must be at least 6 characters.' };
-  }
+async function loginAdminAsync(key, clientIdentifier = 'local') {
+  return buildLoginOutcome(clientIdentifier, await checkAdminKeyAsync(key));
+}
 
-  const auth = hashPassword(newKey);
+function applyUpdatedPasswordRecord(auth) {
   cachedAuth = auth;
-
-  // Invalidate previous session tokens for safety
   activeSessionTokens.clear();
   const newToken = createSessionToken();
 
@@ -195,6 +223,29 @@ function updateAdminPassword(currentKey, newKey) {
   }
 }
 
+/**
+ * Changes admin password and persists new PBKDF2-SHA-512 hash
+ */
+function updateAdminPassword(currentKey, newKey) {
+  if (!checkAdminKey(currentKey)) {
+    return { success: false, message: 'Current master password is incorrect.' };
+  }
+  if (!newKey || typeof newKey !== 'string' || newKey.length < 6) {
+    return { success: false, message: 'New password must be at least 6 characters.' };
+  }
+  return applyUpdatedPasswordRecord(hashPassword(newKey));
+}
+
+async function updateAdminPasswordAsync(currentKey, newKey) {
+  if (!(await checkAdminKeyAsync(currentKey))) {
+    return { success: false, message: 'Current master password is incorrect.' };
+  }
+  if (!newKey || typeof newKey !== 'string' || newKey.length < 6) {
+    return { success: false, message: 'New password must be at least 6 characters.' };
+  }
+  return applyUpdatedPasswordRecord(await hashPasswordAsync(newKey));
+}
+
 function isClientTroll(clientIdentifier) {
   const record = intruderTracker.get(clientIdentifier);
   return Boolean(record && record.isTroll);
@@ -202,10 +253,15 @@ function isClientTroll(clientIdentifier) {
 
 module.exports = {
   checkAdminKey,
+  checkAdminKeyAsync,
   loginAdmin,
+  loginAdminAsync,
   updateAdminPassword,
+  updateAdminPasswordAsync,
   hashPassword,
+  hashPasswordAsync,
   verifyPassword,
+  verifyPasswordAsync,
   isClientTroll,
   DEFAULT_PASS
 };

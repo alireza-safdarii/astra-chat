@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
-import { io } from 'socket.io-client';
 import { ServerlessSignalingTransport } from '../network/serverlessTransport';
 import { isStaticEdgeHost, isJsonResponse } from '../utils/helpers';
 
@@ -15,12 +14,25 @@ export function useSocket() {
     let cancelled = false;
     let client = null;
     let fallbackTimer = null;
+    let switchedToServerless = false;
+    const healthController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let healthTimeout = null;
+
+    const clearFallbackTimer = () => {
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
 
     const setupServerlessTransport = () => {
-      if (cancelled) return;
+      if (cancelled || switchedToServerless) return;
+      switchedToServerless = true;
+      clearFallbackTimer();
       console.log('[Signaling] Activating Decentralized Serverless Transport (MQTT over WSS)...');
       if (client && typeof client.disconnect === 'function') {
         try { client.disconnect(); } catch (e) {}
+        client = null;
       }
 
       const serverless = new ServerlessSignalingTransport();
@@ -44,53 +56,71 @@ export function useSocket() {
       }
     };
 
-    const startSocketIoClient = () => {
-      if (cancelled) return;
-      client = io({
-        reconnection: true,
-        reconnectionAttempts: 3,
-        reconnectionDelay: 1000,
-        reconnectionDelayMax: 3000,
-        timeout: 4000,
-        transports: ['websocket', 'polling']
-      });
+    const startSocketIoClient = async () => {
+      if (cancelled || switchedToServerless) return;
+      try {
+        const { io } = await import('socket.io-client');
+        if (cancelled || switchedToServerless) return;
 
-      socketRef.current = client;
+        client = io({
+          reconnection: true,
+          reconnectionAttempts: 3,
+          reconnectionDelay: 1000,
+          reconnectionDelayMax: 3000,
+          timeout: 4000,
+          transports: ['websocket', 'polling']
+        });
 
-      client.on('connect', () => {
-        if (fallbackTimer) clearTimeout(fallbackTimer);
-        if (cancelled) return;
-        setIsConnected(true);
-        setSocketId(client.id);
-        setIsServerless(false);
-      });
+        socketRef.current = client;
 
-      client.on('disconnect', () => {
-        if (cancelled) return;
-        setIsConnected(false);
-      });
+        client.on('connect', () => {
+          clearFallbackTimer();
+          if (cancelled) return;
+          setIsConnected(true);
+          setSocketId(client.id);
+          setIsServerless(false);
+        });
 
-      // If cannot connect to local server within 3 seconds, auto-fallback to serverless
-      fallbackTimer = setTimeout(() => {
-        if (!cancelled && client && !client.connected) {
-          console.warn('[Signaling] Local Socket.IO unreachable. Automatically falling back to Serverless Mode...');
-          setupServerlessTransport();
-        }
-      }, 3000);
+        client.on('disconnect', () => {
+          if (cancelled) return;
+          setIsConnected(false);
+        });
 
-      client.on('connect_error', () => {
-        if (!cancelled && client && !client.connected) {
-          console.warn('[Signaling] Socket.IO connection failed. Switching to Serverless Mode...');
-          setupServerlessTransport();
-        }
-      });
+        // If cannot connect to local server within 3 seconds, auto-fallback to serverless
+        fallbackTimer = setTimeout(() => {
+          if (!cancelled && client && !client.connected) {
+            console.warn('[Signaling] Local Socket.IO unreachable. Automatically falling back to Serverless Mode...');
+            setupServerlessTransport();
+          }
+        }, 3000);
+
+        client.on('connect_error', () => {
+          if (!cancelled && client && !client.connected) {
+            console.warn('[Signaling] Socket.IO connection failed. Switching to Serverless Mode...');
+            setupServerlessTransport();
+          }
+        });
+      } catch {
+        if (!cancelled) setupServerlessTransport();
+      }
     };
 
     if (preferServerless) {
       setupServerlessTransport();
     } else {
-      fetch('/api/health', { method: 'GET', cache: 'no-store' })
+      if (healthController) {
+        healthTimeout = setTimeout(() => healthController.abort(), 2500);
+      }
+      fetch('/api/health', {
+        method: 'GET',
+        cache: 'no-store',
+        ...(healthController ? { signal: healthController.signal } : {})
+      })
         .then((res) => {
+          if (healthTimeout) {
+            clearTimeout(healthTimeout);
+            healthTimeout = null;
+          }
           if (cancelled) return;
           if (res.ok && isJsonResponse(res)) {
             startSocketIoClient();
@@ -99,13 +129,21 @@ export function useSocket() {
           }
         })
         .catch(() => {
+          if (healthTimeout) {
+            clearTimeout(healthTimeout);
+            healthTimeout = null;
+          }
           if (!cancelled) setupServerlessTransport();
         });
     }
 
     return () => {
       cancelled = true;
-      if (fallbackTimer) clearTimeout(fallbackTimer);
+      clearFallbackTimer();
+      if (healthTimeout) clearTimeout(healthTimeout);
+      if (healthController) {
+        try { healthController.abort(); } catch {}
+      }
       if (socketRef.current && typeof socketRef.current.disconnect === 'function') {
         socketRef.current.disconnect();
       }

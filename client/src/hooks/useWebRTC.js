@@ -68,17 +68,42 @@ export function useWebRTC(socket, emitWithAck) {
     isMutedRef.current = isMuted;
   }, [isMuted]);
 
+  // Shared AudioContext + single polling loop across all call speaking monitors
+  const sharedAudioCtxRef = useRef(null);
+  const sharedMonitorEntriesRef = useRef(new Set());
+  const sharedMonitorTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (sharedMonitorTimerRef.current) {
+        clearInterval(sharedMonitorTimerRef.current);
+        sharedMonitorTimerRef.current = null;
+      }
+      for (const item of sharedMonitorEntriesRef.current) {
+        try {
+          item.source.disconnect();
+          item.analyser.disconnect();
+        } catch {}
+      }
+      sharedMonitorEntriesRef.current.clear();
+      if (sharedAudioCtxRef.current && sharedAudioCtxRef.current.state !== 'closed') {
+        sharedAudioCtxRef.current.close().catch(() => {});
+        sharedAudioCtxRef.current = null;
+      }
+    };
+  }, []);
+
   // Update available devices
   const refreshDevices = useCallback(async () => {
     const devs = await getMediaDevices();
     setDevices(devs);
-    if (devs.audioInputs.length > 0 && !selectedAudioDevice) {
-      setSelectedAudioDevice(devs.audioInputs[0].deviceId);
+    if (devs.audioInputs.length > 0) {
+      setSelectedAudioDevice((prev) => prev || devs.audioInputs[0].deviceId);
     }
-    if (devs.videoInputs.length > 0 && !selectedVideoDevice) {
-      setSelectedVideoDevice(devs.videoInputs[0].deviceId);
+    if (devs.videoInputs.length > 0) {
+      setSelectedVideoDevice((prev) => prev || devs.videoInputs[0].deviceId);
     }
-  }, [selectedAudioDevice, selectedVideoDevice]);
+  }, []);
 
   useEffect(() => {
     refreshDevices();
@@ -106,13 +131,17 @@ export function useWebRTC(socket, emitWithAck) {
     };
   }, [isInCall]);
 
-  // Speaking detection for a stream
-  const setupAudioMonitoring = (stream, onSpeakingChange) => {
+  // Speaking detection for a stream (shares one AudioContext and one interval across all peers)
+  const setupAudioMonitoring = useCallback((stream, onSpeakingChange) => {
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx || !stream.getAudioTracks().length) return null;
 
-      const audioCtx = new AudioCtx();
+      let audioCtx = sharedAudioCtxRef.current;
+      if (!audioCtx || audioCtx.state === 'closed') {
+        audioCtx = new AudioCtx();
+        sharedAudioCtxRef.current = audioCtx;
+      }
       if (audioCtx.state === 'suspended') {
         audioCtx.resume().catch(() => {});
       }
@@ -124,41 +153,58 @@ export function useWebRTC(socket, emitWithAck) {
       const source = audioCtx.createMediaStreamSource(stream);
       source.connect(analyser);
 
-      const dataArray = new Uint8Array(analyser.frequencyBinCount);
-      let isCurrentlySpeaking = false;
-
-      const checkVolume = () => {
-        if (audioCtx.state === 'closed') return;
-        analyser.getByteFrequencyData(dataArray);
-
-        let sum = 0;
-        for (let i = 0; i < dataArray.length; i++) {
-          sum += dataArray[i];
-        }
-        const average = sum / dataArray.length;
-        const speaking = average > 18; // RMS threshold
-
-        if (speaking !== isCurrentlySpeaking) {
-          isCurrentlySpeaking = speaking;
-          onSpeakingChange(speaking);
-        }
+      const entry = {
+        analyser,
+        source,
+        dataArray: new Uint8Array(analyser.frequencyBinCount),
+        isCurrentlySpeaking: false,
+        onSpeakingChange
       };
+      sharedMonitorEntriesRef.current.add(entry);
 
-      const interval = setInterval(checkVolume, 120);
+      if (!sharedMonitorTimerRef.current) {
+        sharedMonitorTimerRef.current = setInterval(() => {
+          const ctx = sharedAudioCtxRef.current;
+          if (!ctx || ctx.state === 'closed') return;
+          for (const item of sharedMonitorEntriesRef.current) {
+            item.analyser.getByteFrequencyData(item.dataArray);
+            let sum = 0;
+            for (let i = 0; i < item.dataArray.length; i++) {
+              sum += item.dataArray[i];
+            }
+            const speaking = sum / item.dataArray.length > 18;
+            if (speaking !== item.isCurrentlySpeaking) {
+              item.isCurrentlySpeaking = speaking;
+              item.onSpeakingChange(speaking);
+            }
+          }
+        }, 120);
+      }
 
       return {
         stop: () => {
-          clearInterval(interval);
+          sharedMonitorEntriesRef.current.delete(entry);
           try {
             source.disconnect();
-            audioCtx.close();
+            analyser.disconnect();
           } catch (e) {}
+          if (sharedMonitorEntriesRef.current.size === 0) {
+            if (sharedMonitorTimerRef.current) {
+              clearInterval(sharedMonitorTimerRef.current);
+              sharedMonitorTimerRef.current = null;
+            }
+            const ctx = sharedAudioCtxRef.current;
+            sharedAudioCtxRef.current = null;
+            if (ctx && ctx.state !== 'closed') {
+              ctx.close().catch(() => {});
+            }
+          }
         }
       };
     } catch (err) {
       return null;
     }
-  };
+  }, []);
 
   /**
    * Apply any ICE candidates that were queued while remoteDescription was setting
@@ -587,11 +633,13 @@ export function useWebRTC(socket, emitWithAck) {
           return null;
         }
 
-        // Connect to any existing participants via P2P Mesh
+        // Connect to any existing participants concurrently via P2P Mesh
         if (res && res.existingParticipants && res.existingParticipants.length > 0) {
-          for (const existingPeer of res.existingParticipants) {
-            await setupPeerMesh(existingPeer.socketId, existingPeer.username, roomId);
-          }
+          await Promise.allSettled(
+            res.existingParticipants.map((existingPeer) =>
+              setupPeerMesh(existingPeer.socketId, existingPeer.username, roomId)
+            )
+          );
         }
 
         return res;

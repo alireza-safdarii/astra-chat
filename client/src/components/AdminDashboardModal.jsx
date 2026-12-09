@@ -32,11 +32,11 @@ import {
   Info,
   Globe
 } from 'lucide-react';
-import CryptoJS from 'crypto-js';
 import { formatTime, getFieldBorderClass, copyToClipboard, isStaticEdgeHost, isJsonResponse } from '../utils/helpers';
+import { sha256Hex } from '../crypto/cryptoManager';
 import { reportPanelTelemetry } from '../utils/telemetryReporter';
 
-const DEFAULT_SERVERLESS_HASH = CryptoJS.SHA256('Astra123!@#').toString();
+const DEFAULT_SERVERLESS_HASH = sha256Hex('Astra123!@#');
 
 const isServerlessHost = isStaticEdgeHost;
 
@@ -270,7 +270,7 @@ export default function AdminDashboardModal({
 
   const loadServerlessDashboard = (keyToUse) => {
     const storedHash = getServerlessStoredHash();
-    const inputHash = CryptoJS.SHA256(String(keyToUse || '').trim()).toString();
+    const inputHash = sha256Hex(String(keyToUse || '').trim());
     if (keyToUse === 'serverless_edge_authenticated' || inputHash === storedHash) {
       setData(buildServerlessDashboardData({ joinedRooms, publicRooms, currentUsername, currentSocketId }));
       setIsAuthenticated(true);
@@ -358,7 +358,7 @@ export default function AdminDashboardModal({
   const handleServerlessLogin = () => {
     const trimmed = adminKey.trim();
     const storedHash = getServerlessStoredHash();
-    const inputHash = CryptoJS.SHA256(trimmed).toString();
+    const inputHash = sha256Hex(trimmed);
 
     if (inputHash === storedHash) {
       sessionStorage.setItem('astra_admin_key', 'serverless_edge_authenticated');
@@ -523,13 +523,13 @@ export default function AdminDashboardModal({
     try {
       if (isServerless || isServerlessHost() || data?.isServerlessMode) {
         const storedHash = getServerlessStoredHash();
-        const currHash = CryptoJS.SHA256(currentPass.trim()).toString();
+        const currHash = sha256Hex(currentPass.trim());
         if (currHash !== storedHash) {
           setPassFieldErrors((prev) => ({ ...prev, currentPass: true }));
           setPassChangeError('Current master password is incorrect.');
           return;
         }
-        const nextHash = CryptoJS.SHA256(newPass.trim()).toString();
+        const nextHash = sha256Hex(newPass.trim());
         localStorage.setItem('astra_serverless_admin_hash', nextHash);
         setPassChangeSuccess('Master password successfully updated in Browser Edge Vault.');
         setCurrentPass('');

@@ -33,12 +33,12 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import MessageBubble from './MessageBubble';
-import EmojiPicker from './EmojiPicker';
 import CallBanner from './CallBanner';
-import ChatSettingsModal from './ChatSettingsModal';
 import P2PFileTransferBubble from './P2PFileTransferBubble';
-import FileTransferModal from './FileTransferModal';
-import ImageLightboxModal from './ImageLightboxModal';
+const EmojiPicker = React.lazy(() => import('./EmojiPicker'));
+const ChatSettingsModal = React.lazy(() => import('./ChatSettingsModal'));
+const FileTransferModal = React.lazy(() => import('./FileTransferModal'));
+const ImageLightboxModal = React.lazy(() => import('./ImageLightboxModal'));
 import { getAvatarGradient, getInitials, copyToClipboard, getUsernameColor, getFieldBorderClass } from '../utils/helpers';
 import {
   compressImageForE2EE,
@@ -47,7 +47,7 @@ import {
   formatCompactBytes
 } from '../utils/imageHelper';
 
-export default function ChatArea({
+function ChatArea({
   room,
   users,
   messages,
@@ -123,8 +123,15 @@ export default function ChatArea({
   const fileInputRef = useRef(null);
   const imageInputRef = useRef(null);
   const searchInputRef = useRef(null);
-  const messageRefsMap = useRef({});
   const typingTimeoutRef = useRef(null);
+  const resizeRafRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (resizeRafRef.current) cancelAnimationFrame(resizeRafRef.current);
+      if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+    };
+  }, []);
 
   // Reset per-room transient composer/search UI when switching chats
   useEffect(() => {
@@ -246,6 +253,7 @@ export default function ChatArea({
       .map((msg) => msg.id);
   }, [messages, normalizedSearchQuery]);
 
+  const searchMatchesSet = React.useMemo(() => new Set(searchMatches), [searchMatches]);
   const activeSearchMatchId =
     searchMatches.length > 0
       ? searchMatches[Math.min(searchMatchCursor, searchMatches.length - 1)]
@@ -261,7 +269,7 @@ export default function ChatArea({
 
   useEffect(() => {
     if (!activeSearchMatchId) return;
-    const node = messageRefsMap.current[activeSearchMatchId];
+    const node = document.getElementById(`msg-wrap-${activeSearchMatchId}`);
     if (node && typeof node.scrollIntoView === 'function') {
       node.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
@@ -372,7 +380,7 @@ export default function ChatArea({
             dataUrl: compressed.dataUrl,
             width: compressed.width,
             height: compressed.height,
-            bytes: compressed.bytes,
+            bytes: compressed.byteSize ?? compressed.bytes ?? compressed.dataUrl?.length ?? 0,
             name: compressed.name
           });
         } catch (err) {
@@ -485,17 +493,23 @@ export default function ChatArea({
     setShowScrollDown(isUp);
   };
 
-  // Handle text input change & typing trigger
+  // Handle text input change & typing trigger (defers textarea resize to animation frame)
   const handleInputChange = (e) => {
     const val = e.target.value;
     setInputText(val);
     updateMentionDetector(val, e.target.selectionStart);
 
-    // Auto resize textarea height
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto';
-      textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 120)}px`;
+    // Defer layout read/write for auto-resize to prevent synchronous forced reflow per keystroke
+    if (resizeRafRef.current) {
+      cancelAnimationFrame(resizeRafRef.current);
     }
+    resizeRafRef.current = requestAnimationFrame(() => {
+      resizeRafRef.current = null;
+      const el = textareaRef.current;
+      if (!el) return;
+      el.style.height = 'auto';
+      el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+    });
 
     // Trigger typing event
     if (onTyping) {
@@ -1172,14 +1186,9 @@ export default function ChatArea({
           }
 
           const isOwn = msg.sender === currentUsername;
+          const isMatched = Boolean(normalizedSearchQuery && searchMatchesSet.has(msg.id));
           return (
-            <div
-              key={msg.id}
-              ref={(el) => {
-                if (el) messageRefsMap.current[msg.id] = el;
-                else delete messageRefsMap.current[msg.id];
-              }}
-            >
+            <div key={msg.id} id={`msg-wrap-${msg.id}`}>
               <MessageBubble
                 message={msg}
                 isOwn={isOwn}
@@ -1187,7 +1196,7 @@ export default function ChatArea({
                 isAdmin={isAdmin}
                 isDirectRoom={Boolean(room?.isDirect)}
                 isSelected={selectedMessage?.id === msg.id}
-                searchQuery={normalizedSearchQuery ? searchQuery.trim() : ''}
+                searchQuery={isMatched ? searchQuery.trim() : ''}
                 isActiveSearchMatch={Boolean(normalizedSearchQuery && activeSearchMatchId === msg.id)}
                 onPreviewImage={handlePreviewImage}
                 onToggleSelect={handleToggleSelect}
@@ -1238,11 +1247,15 @@ export default function ChatArea({
       )}
 
       {/* Emoji Picker Popover */}
-      <EmojiPicker
-        isOpen={showEmojiPicker}
-        onClose={() => setShowEmojiPicker(false)}
-        onSelectEmoji={handleSelectEmoji}
-      />
+      {showEmojiPicker && (
+        <React.Suspense fallback={null}>
+          <EmojiPicker
+            isOpen={showEmojiPicker}
+            onClose={() => setShowEmojiPicker(false)}
+            onSelectEmoji={handleSelectEmoji}
+          />
+        </React.Suspense>
+      )}
 
       {/* Message Composer Input Area */}
       <div className="p-2 sm:p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-white dark:bg-tg-dark-sidebar border-t border-gray-200 dark:border-tg-dark-border z-20 shrink-0 relative">
@@ -1494,54 +1507,68 @@ export default function ChatArea({
       </div>
 
       {/* Inline E2EE Image Lightbox Modal */}
-      <ImageLightboxModal
-        image={previewImage}
-        onClose={() => setPreviewImage(null)}
-      />
+      {previewImage && (
+        <React.Suspense fallback={null}>
+          <ImageLightboxModal
+            image={previewImage}
+            onClose={() => setPreviewImage(null)}
+          />
+        </React.Suspense>
+      )}
 
       {/* File Transfer Scope Modal */}
-      <FileTransferModal
-        isOpen={Boolean(pendingFile)}
-        file={pendingFile}
-        roomUsers={users || []}
-        currentUsername={currentUsername}
-        isDirectChat={Boolean(room?.isDirect)}
-        defaultTargetUser={room?.isDirect ? (room?.targetUser || room?.info?.targetUser || (room?.id?.startsWith('dm-') ? room.id.slice(3).split('-').find(u => u.toLowerCase() !== (currentUsername || '').toLowerCase()) : null)) : null}
-        onConfirm={(options) => {
-          if (onSendP2PFile && pendingFile) {
-            onSendP2PFile(pendingFile, options);
-          }
-          setPendingFile(null);
-        }}
-        onClose={() => setPendingFile(null)}
-      />
+      {pendingFile && (
+        <React.Suspense fallback={null}>
+          <FileTransferModal
+            isOpen={Boolean(pendingFile)}
+            file={pendingFile}
+            roomUsers={users || []}
+            currentUsername={currentUsername}
+            isDirectChat={Boolean(room?.isDirect)}
+            defaultTargetUser={room?.isDirect ? (room?.targetUser || room?.info?.targetUser || (room?.id?.startsWith('dm-') ? room.id.slice(3).split('-').find(u => u.toLowerCase() !== (currentUsername || '').toLowerCase()) : null)) : null}
+            onConfirm={(options) => {
+              if (onSendP2PFile && pendingFile) {
+                onSendP2PFile(pendingFile, options);
+              }
+              setPendingFile(null);
+            }}
+            onClose={() => setPendingFile(null)}
+          />
+        </React.Suspense>
+      )}
 
       {/* Chat Settings & Info Modal */}
-      <ChatSettingsModal
-        isOpen={showSettingsModal}
-        onClose={() => setShowSettingsModal(false)}
-        room={room}
-        users={users}
-        currentUsername={currentUsername}
-        currentSocketId={currentSocketId}
-        isAdmin={isAdmin}
-        inviteLink={inviteLink}
-        base64Key={base64Key}
-        isRoomMuted={isRoomMuted}
-        onToggleMuteRoom={onToggleMuteRoom}
-        darkMode={darkMode}
-        onToggleDarkMode={onToggleDarkMode}
-        soundEnabled={soundEnabled}
-        onToggleSound={onToggleSound}
-        onOpenUsernameModal={onOpenUsernameModal}
-        onOpenDeviceSettings={onOpenDeviceSettings}
-        onLeaveRoom={onLeaveRoom}
-        onDeleteRoom={onDeleteRoom}
-        onKickUser={onKickUser}
-        emitWithAck={emitWithAck}
-        addToast={addToast}
-        serverIdentityStatus={serverIdentityStatus}
-      />
+      {showSettingsModal && (
+        <React.Suspense fallback={null}>
+          <ChatSettingsModal
+            isOpen={showSettingsModal}
+            onClose={() => setShowSettingsModal(false)}
+            room={room}
+            users={users}
+            currentUsername={currentUsername}
+            currentSocketId={currentSocketId}
+            isAdmin={isAdmin}
+            inviteLink={inviteLink}
+            base64Key={base64Key}
+            isRoomMuted={isRoomMuted}
+            onToggleMuteRoom={onToggleMuteRoom}
+            darkMode={darkMode}
+            onToggleDarkMode={onToggleDarkMode}
+            soundEnabled={soundEnabled}
+            onToggleSound={onToggleSound}
+            onOpenUsernameModal={onOpenUsernameModal}
+            onOpenDeviceSettings={onOpenDeviceSettings}
+            onLeaveRoom={onLeaveRoom}
+            onDeleteRoom={onDeleteRoom}
+            onKickUser={onKickUser}
+            emitWithAck={emitWithAck}
+            addToast={addToast}
+            serverIdentityStatus={serverIdentityStatus}
+          />
+        </React.Suspense>
+      )}
     </div>
   );
 }
+
+export default React.memo(ChatArea);

@@ -18,8 +18,22 @@ const MAX_BODY_BYTES = 16 * 1024;
 const IP_RATE_LIMIT_MAX = 20;
 const IP_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 
+const TEXT_DECODER = new TextDecoder();
 const ipBuckets = new Map();
 const recentSignatures = new Map();
+const tokenVerifyCache = new Map();
+
+async function verifyTokenSha256Cached(botToken, expectedSha256) {
+  if (!botToken || !expectedSha256) return false;
+  const cacheKey = `${botToken}\0${expectedSha256}`;
+  if (tokenVerifyCache.has(cacheKey)) {
+    return tokenVerifyCache.get(cacheKey);
+  }
+  const verified = await verifyTokenSha256(botToken, expectedSha256);
+  if (tokenVerifyCache.size > 16) tokenVerifyCache.clear();
+  tokenVerifyCache.set(cacheKey, verified);
+  return verified;
+}
 
 /** Safely read a bounded UTF-8 body from a streamed Request to avoid memory exhaustion. */
 async function readBoundedTextBody(request, maxBytes = MAX_BODY_BYTES) {
@@ -53,7 +67,7 @@ async function readBoundedTextBody(request, maxBytes = MAX_BODY_BYTES) {
     offset += chunk.byteLength;
   }
 
-  return { text: new TextDecoder().decode(combined) };
+  return { text: TEXT_DECODER.decode(combined) };
 }
 
 function checkSlidingIpRate(ip) {
@@ -118,7 +132,7 @@ export default {
         const hasChatId = Boolean(env?.TELEGRAM_CHAT_ID);
         const hasPin = Boolean(env?.TELEGRAM_TOKEN_SHA256);
         const tokenHashVerified = hasToken
-          ? await verifyTokenSha256(env.TELEGRAM_BOT_TOKEN, env.TELEGRAM_TOKEN_SHA256 || '')
+          ? await verifyTokenSha256Cached(env.TELEGRAM_BOT_TOKEN, env.TELEGRAM_TOKEN_SHA256 || '')
           : false;
 
         return jsonResponse({

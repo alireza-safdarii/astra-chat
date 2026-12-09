@@ -1,21 +1,21 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useSocket } from './hooks/useSocket';
 import { useWebRTC } from './hooks/useWebRTC';
 import { useP2PFileTransfer } from './hooks/useP2PFileTransfer';
 import Sidebar from './components/Sidebar';
 import ChatArea from './components/ChatArea';
 import UsernameModal from './components/UsernameModal';
-import CreateRoomModal from './components/CreateRoomModal';
-import RoomMembersModal from './components/RoomMembersModal';
-import JoinRoomKeyModal from './components/JoinRoomKeyModal';
-import CallModal from './components/CallModal';
-import DeviceSettingsModal from './components/DeviceSettingsModal';
-import InviteManagerModal from './components/InviteManagerModal';
-
-const AdminDashboardModal = React.lazy(() => import('./components/AdminDashboardModal'));
 import InactivityBanner from './components/InactivityBanner';
-import OnboardingModal from './components/OnboardingModal';
 import Toast from './components/Toast';
+
+const CreateRoomModal = React.lazy(() => import('./components/CreateRoomModal'));
+const RoomMembersModal = React.lazy(() => import('./components/RoomMembersModal'));
+const JoinRoomKeyModal = React.lazy(() => import('./components/JoinRoomKeyModal'));
+const CallModal = React.lazy(() => import('./components/CallModal'));
+const DeviceSettingsModal = React.lazy(() => import('./components/DeviceSettingsModal'));
+const InviteManagerModal = React.lazy(() => import('./components/InviteManagerModal'));
+const AdminDashboardModal = React.lazy(() => import('./components/AdminDashboardModal'));
+const OnboardingModal = React.lazy(() => import('./components/OnboardingModal'));
 import {
   setRoomKey,
   getRoomKey,
@@ -51,6 +51,7 @@ const WARNING_THRESHOLD_SECONDS = 5 * 60; // 5 minutes countdown warning (300 se
 const MAX_ROOM_MESSAGES = 100;
 const MAX_SESSION_MESSAGES_PER_ROOM = 40;
 const MAX_SESSION_IMAGE_MESSAGES_PER_ROOM = 4;
+const EMPTY_ARRAY = [];
 
 const appendBoundedMessage = (messages = [], nextMsg, limit = MAX_ROOM_MESSAGES) => {
   const list = Array.isArray(messages) ? messages : [];
@@ -163,7 +164,10 @@ const loadSessionFromStorage = () => {
 };
 
 export default function App() {
-  const initialSessionRef = useRef(loadSessionFromStorage());
+  const initialSessionRef = useRef(null);
+  if (initialSessionRef.current === null) {
+    initialSessionRef.current = loadSessionFromStorage();
+  }
   const { socket, isConnected, socketId, isServerless, emitWithAck } = useSocket();
 
   // WebRTC Voice & Video Call State
@@ -189,11 +193,17 @@ export default function App() {
     switchDevice
   } = useWebRTC(socket, emitWithAck);
 
+  const isInCallRef = useRef(isInCall);
+  isInCallRef.current = isInCall;
+  const callRoomIdRef = useRef(callRoomId);
+  callRoomIdRef.current = callRoomId;
+
   const [showCallModal, setShowCallModal] = useState(false);
   const [isCallModalMinimized, setIsCallModalMinimized] = useState(false);
 
   // User identity (ephemeral session)
   const [username, setUsername] = useState(() => initialSessionRef.current.username);
+  const [hasSavedUsername, setHasSavedUsername] = useState(() => Boolean(initialSessionRef.current.username));
   const [showUsernameModal, setShowUsernameModal] = useState(!initialSessionRef.current.username);
 
   // Theme & Preferences
@@ -257,7 +267,12 @@ export default function App() {
   const joiningRoomsRef = useRef(new Set());
   const recentMsgTimestampsRef = useRef([]);
   const spamToastAtRef = useRef(0);
+  const lastTypingEmitRef = useRef({ roomId: null, isTyping: false, sentAt: 0 });
   const [spamCooldownUntil, setSpamCooldownUntil] = useState(0);
+  const spamCooldownUntilRef = useRef(0);
+  spamCooldownUntilRef.current = spamCooldownUntil;
+  const socketIdRef = useRef(socketId);
+  socketIdRef.current = socketId;
   const [spamCooldownSeconds, setSpamCooldownSeconds] = useState(0);
 
   useEffect(() => {
@@ -306,10 +321,12 @@ export default function App() {
   });
 
   // Handler to initiate a direct P2P or In-Memory Multicast file transfer offer
-  const handleSendP2PFile = async (file, options = {}) => {
-    if (!activeRoomId) return;
-    const roomData = joinedRoomsRef.current[activeRoomId];
+  const handleSendP2PFile = useCallback(async (file, options = {}) => {
+    const roomId = activeRoomIdRef.current;
+    if (!roomId) return;
+    const roomData = joinedRoomsRef.current[roomId];
     if (!roomData) return;
+    const senderUsername = usernameRef.current;
 
     try {
       let targetSocketId = options.targetSocketId || null;
@@ -328,7 +345,7 @@ export default function App() {
       }
 
       const transferRecord = await startFileTransfer({
-        roomId: activeRoomId,
+        roomId,
         file,
         targetSocketId,
         targetUsername,
@@ -339,8 +356,8 @@ export default function App() {
       // Inject the P2P transfer message into the active room's messages list
       const p2pMessage = {
         id: transferRecord.transferId,
-        sender: username,
-        senderSocketId: socket.id,
+        sender: senderUsername,
+        senderSocketId: socketIdRef.current || socket?.id,
         timestamp: Date.now(),
         isP2PFile: true,
         transferId: transferRecord.transferId,
@@ -351,11 +368,11 @@ export default function App() {
       };
 
       setJoinedRooms((prev) => {
-        const curRoom = prev[activeRoomId];
+        const curRoom = prev[roomId];
         if (!curRoom) return prev;
         return {
           ...prev,
-          [activeRoomId]: {
+          [roomId]: {
             ...curRoom,
             messages: [...curRoom.messages, p2pMessage]
           }
@@ -366,7 +383,7 @@ export default function App() {
     } catch (err) {
       addToast(err.message || 'Error initiating file transfer.', 'error');
     }
-  };
+  }, [startFileTransfer, socket, addToast]);
 
   // Sync dark mode class
   useEffect(() => {
@@ -540,6 +557,7 @@ export default function App() {
       setJoinedRooms({});
       setActiveRoomId(null);
       setUsername('');
+      setHasSavedUsername(false);
       setShowUsernameModal(true);
       setCountdownSeconds(null);
       inactivityNotifSentRef.current = false;
@@ -601,6 +619,7 @@ export default function App() {
         setJoinedRooms({});
         setActiveRoomId(null);
         setUsername('');
+        setHasSavedUsername(false);
         setShowUsernameModal(true);
         setCountdownSeconds(null);
       } else if (e.key === 'telecrypt_last_active') {
@@ -752,18 +771,13 @@ export default function App() {
     sessionStorage.setItem('telecrypt_last_active', String(now));
 
     setUsername(newUsername);
+    setHasSavedUsername(true);
     localStorage.setItem('telecrypt_username', newUsername);
     sessionStorage.setItem('telecrypt_username', newUsername);
     setShowUsernameModal(false);
 
-    // Prompt for notification permission on initial entry
+    // Prompt for notification permission on initial entry (tutorial opens via lobby icon on demand)
     requestNotificationPermission().catch(() => {});
-
-    // Check whether to show onboarding guide for desktop/mobile
-    const hasSeenOnboarding = localStorage.getItem('astra_onboarding_shown');
-    if (!hasSeenOnboarding) {
-      setShowOnboardingModal(true);
-    }
 
     if (socket && socket.connected) {
       try {
@@ -1302,7 +1316,8 @@ export default function App() {
         }
       }
 
-      let key = getRoomKey(roomId) || joinedRoomsRef.current[roomId]?.key;
+      let roomSnapshot = joinedRoomsRef.current[roomId];
+      let key = getRoomKey(roomId) || roomSnapshot?.key;
       let dmUpgradePatch = null;
 
       // Dynamic X25519 ECDH key resolution / rotation handling for Direct Messages
@@ -1311,21 +1326,27 @@ export default function App() {
         const isSelfEcho = sender.toLowerCase() === myNameLower;
         const ecdhPeerPub = isSelfEcho ? recipientEcdhPubKey : senderEcdhPubKey;
         if (ecdhPeerPub) {
-          try {
-            const derivedKey = await deriveEcdhSharedAesKey(ecdhPeerPub, roomId);
-            key = derivedKey;
-            setRoomKey(roomId, derivedKey);
-            const myEcdh = getOrCreateSessionEcdhKeyPair();
-            dmUpgradePatch = {
-              key: derivedKey,
-              base64Key: await exportKeyToBase64(derivedKey),
-              keyMode: 'x25519-ecdh',
-              peerEcdhPubKey: ecdhPeerPub,
-              safetyNumber: computePairSafetyNumber(myEcdh.publicKeyBase64, ecdhPeerPub),
-              keyFingerprint: await computeKeyFingerprint(derivedKey)
-            };
-          } catch (e) {
-            console.warn('[ECDH] Failed deriving dynamic DM key:', e);
+          const alreadySynced =
+            key &&
+            roomSnapshot?.info?.keyMode === 'x25519-ecdh' &&
+            roomSnapshot?.info?.peerEcdhPubKey === ecdhPeerPub;
+          if (!alreadySynced) {
+            try {
+              const derivedKey = await deriveEcdhSharedAesKey(ecdhPeerPub, roomId);
+              key = derivedKey;
+              setRoomKey(roomId, derivedKey);
+              const myEcdh = getOrCreateSessionEcdhKeyPair();
+              dmUpgradePatch = {
+                key: derivedKey,
+                base64Key: await exportKeyToBase64(derivedKey),
+                keyMode: 'x25519-ecdh',
+                peerEcdhPubKey: ecdhPeerPub,
+                safetyNumber: computePairSafetyNumber(myEcdh.publicKeyBase64, ecdhPeerPub),
+                keyFingerprint: await computeKeyFingerprint(derivedKey)
+              };
+            } catch (e) {
+              console.warn('[ECDH] Failed deriving dynamic DM key:', e);
+            }
           }
         }
       }
@@ -1475,13 +1496,13 @@ export default function App() {
     const onUserTyping = ({ roomId, username: typingUser, isTyping }) => {
       setTypingMap((prev) => {
         const currentList = prev[roomId] || [];
-        let updated;
         if (isTyping) {
-          updated = Array.from(new Set([...currentList, typingUser]));
+          if (currentList.includes(typingUser)) return prev;
+          return { ...prev, [roomId]: [...currentList, typingUser] };
         } else {
-          updated = currentList.filter((u) => u !== typingUser);
+          if (!currentList.includes(typingUser)) return prev;
+          return { ...prev, [roomId]: currentList.filter((u) => u !== typingUser) };
         }
-        return { ...prev, [roomId]: updated };
       });
     };
 
@@ -1788,16 +1809,21 @@ export default function App() {
     }
   };
 
+  const joinRoomWithKeyRef = useRef(joinRoomWithKey);
+  joinRoomWithKeyRef.current = joinRoomWithKey;
+
   // Handle Join Public Room from Explore
-  const handleJoinPublicRoom = async (room) => {
-    if (joinedRooms[room.id]) {
+  const handleJoinPublicRoom = useCallback(async (room) => {
+    if (joinedRoomsRef.current[room.id]) {
       setActiveRoomId(room.id);
       return;
     }
 
+    const currentUser = usernameRef.current;
+
     // 1. If room has a known public key, join directly with 1 click!
     if (room.publicKey) {
-      await joinRoomWithKey(room.id, room.publicKey, username);
+      await joinRoomWithKeyRef.current(room.id, room.publicKey, currentUser);
       return;
     }
 
@@ -1810,16 +1836,16 @@ export default function App() {
     // 3. If client already has the key in memory
     if (hasRoomKey(room.id)) {
       const keyObj = getRoomKey(room.id);
-      await joinRoomWithKey(room.id, keyObj, username);
+      await joinRoomWithKeyRef.current(room.id, keyObj, currentUser);
       return;
     }
 
     // Prompt key/passphrase
     setJoinKeyRoom(room);
-  };
+  }, []);
 
   // Handle Manual Refresh of Public Rooms
-  const handleRefreshPublicRooms = async () => {
+  const handleRefreshPublicRooms = useCallback(async () => {
     try {
       const rooms = await emitWithAck('get-public-rooms');
       if (Array.isArray(rooms)) {
@@ -1840,18 +1866,18 @@ export default function App() {
         addToast('Explore rooms list refreshed.', 'info');
       }
     } catch (err) {}
-  };
+  }, [emitWithAck, addToast]);
 
   // Confirm key from modal
-  const handleConfirmRoomKey = async (roomId, keyObj, base64) => {
-    await joinRoomWithKey(roomId, keyObj || base64, username);
-  };
+  const handleConfirmRoomKey = useCallback(async (roomId, keyObj, base64) => {
+    await joinRoomWithKeyRef.current(roomId, keyObj || base64, usernameRef.current);
+  }, []);
 
   // Handle Leave Room
-  const handleLeaveRoom = async (roomId = activeRoomId) => {
+  const handleLeaveRoom = useCallback(async (roomId = activeRoomIdRef.current) => {
     if (!roomId) return;
-    const leavingRoomData = joinedRooms[roomId];
-    if (isInCall && callRoomId === roomId) {
+    const leavingRoomData = joinedRoomsRef.current[roomId];
+    if (isInCallRef.current && callRoomIdRef.current === roomId) {
       await leaveCall();
       setShowCallModal(false);
       setIsCallModalMinimized(false);
@@ -1898,8 +1924,8 @@ export default function App() {
         return copy;
       });
 
-      if (activeRoomId === roomId) {
-        const remainingIds = Object.keys(joinedRooms).filter((id) => id !== roomId);
+      if (activeRoomIdRef.current === roomId) {
+        const remainingIds = Object.keys(joinedRoomsRef.current).filter((id) => id !== roomId);
         setActiveRoomId(remainingIds.length > 0 ? remainingIds[0] : null);
       }
 
@@ -1907,21 +1933,21 @@ export default function App() {
     } catch (err) {
       addToast(err.message || 'Error leaving room.', 'error');
     }
-  };
+  }, [emitWithAck, leaveCall, addToast]);
 
   // Handle Kick User (Admin only)
-  const handleKickUser = async (roomId, targetSocketId) => {
+  const handleKickUser = useCallback(async (roomId, targetSocketId) => {
     try {
       await emitWithAck('kick-user', { roomId, targetSocketId });
       addToast('User removed successfully.', 'success');
     } catch (err) {
       addToast(err.message || 'Error removing user.', 'error');
     }
-  };
+  }, [emitWithAck, addToast]);
 
   // Handle Delete / Destroy Room Permanently (Admin only)
-  const handleDeleteRoom = async (roomId) => {
-    if (isInCall && callRoomId === roomId) {
+  const handleDeleteRoom = useCallback(async (roomId) => {
+    if (isInCallRef.current && callRoomIdRef.current === roomId) {
       leaveCall();
       setShowCallModal(false);
       setIsCallModalMinimized(false);
@@ -1935,17 +1961,17 @@ export default function App() {
         return copy;
       });
       setPublicRooms((prev) => prev.filter((r) => (r.id || r.roomId) !== roomId));
-      if (activeRoomId === roomId) {
+      if (activeRoomIdRef.current === roomId) {
         setActiveRoomId(null);
       }
       addToast('Room was permanently deleted.', 'info');
     } catch (err) {
       addToast(err.message || 'Error deleting room.', 'error');
     }
-  };
+  }, [emitWithAck, leaveCall, addToast]);
 
   // Lookup helper for peer X25519 ECDH public key (RAM -> active rooms -> online list -> signaling lookup)
-  const resolvePeerEcdhPublicKey = async (targetUsername) => {
+  const resolvePeerEcdhPublicKey = useCallback(async (targetUsername) => {
     if (!targetUsername) return null;
     const targetLower = targetUsername.trim().toLowerCase();
 
@@ -1981,26 +2007,28 @@ export default function App() {
     } catch (e) {}
 
     return null;
-  };
+  }, [emitWithAck]);
 
   // Handle Send Encrypted Message with Anti-Spam + Reply + Inline E2EE Images + X25519 ECDH
-  const handleSendMessage = async (plaintext = '', replyTo = null, images = []) => {
+  const handleSendMessage = useCallback(async (plaintext = '', replyTo = null, images = []) => {
     const cleanText = typeof plaintext === 'string' ? plaintext.trim() : '';
     const safeImages = Array.isArray(images)
       ? images.filter((img) => img && isSafeImageDataUrl(img.dataUrl)).slice(0, MAX_INLINE_IMAGES_PER_MSG)
       : [];
 
-    if (!activeRoomId || (!cleanText && safeImages.length === 0)) return false;
+    const roomId = activeRoomIdRef.current;
+    if (!roomId || (!cleanText && safeImages.length === 0)) return false;
 
-    const roomData = joinedRooms[activeRoomId];
+    const roomData = joinedRoomsRef.current[roomId];
     if (!roomData) return false;
 
     const now = Date.now();
-    if (spamCooldownUntil && now < spamCooldownUntil) {
+    const cooldownUntil = spamCooldownUntilRef.current;
+    if (cooldownUntil && now < cooldownUntil) {
       if (now - spamToastAtRef.current > 1500) {
         spamToastAtRef.current = now;
         addToast(
-          `Anti-spam: Please wait ${Math.ceil((spamCooldownUntil - now) / 1000)}s before sending.`,
+          `Anti-spam: Please wait ${Math.ceil((cooldownUntil - now) / 1000)}s before sending.`,
           'error'
         );
       }
@@ -2020,11 +2048,11 @@ export default function App() {
     }
 
     try {
-      let key = roomData.key || getRoomKey(activeRoomId);
+      let key = roomData.key || getRoomKey(roomId);
       let ecdhEnvelopeMeta = {};
 
       // Use true X25519 ECDH pairwise key whenever peer's public key is available for Direct Messages
-      if (roomData.info?.isDirect || activeRoomId.startsWith('dm-')) {
+      if (roomData.info?.isDirect || roomId.startsWith('dm-')) {
         const targetName =
           roomData.info?.targetUser ||
           (roomData.info?.name || '').replace(/^@/, '');
@@ -2035,24 +2063,23 @@ export default function App() {
 
         if (latestPeerPub) {
           const myEcdh = getOrCreateSessionEcdhKeyPair();
-          key = await deriveEcdhSharedAesKey(latestPeerPub, activeRoomId);
-          setRoomKey(activeRoomId, key);
-          const safetyNumber = computePairSafetyNumber(myEcdh.publicKeyBase64, latestPeerPub);
-          const keyFingerprint = await computeKeyFingerprint(key);
+          const alreadySynced =
+            key &&
+            roomData.info?.peerEcdhPubKey === latestPeerPub &&
+            roomData.info?.keyMode === 'x25519-ecdh';
 
-          ecdhEnvelopeMeta = {
-            senderEcdhPubKey: myEcdh.publicKeyBase64,
-            recipientEcdhPubKey: latestPeerPub,
-            cryptoVersion: 'x25519-ecdh-v1'
-          };
+          if (!alreadySynced) {
+            key = await deriveEcdhSharedAesKey(latestPeerPub, roomId);
+            setRoomKey(roomId, key);
+            const safetyNumber = computePairSafetyNumber(myEcdh.publicKeyBase64, latestPeerPub);
+            const keyFingerprint = await computeKeyFingerprint(key);
 
-          if (roomData.info?.peerEcdhPubKey !== latestPeerPub || roomData.info?.keyMode !== 'x25519-ecdh') {
             setJoinedRooms((prev) => {
-              const cur = prev[activeRoomId];
+              const cur = prev[roomId];
               if (!cur) return prev;
               return {
                 ...prev,
-                [activeRoomId]: {
+                [roomId]: {
                   ...cur,
                   key,
                   info: {
@@ -2066,6 +2093,12 @@ export default function App() {
               };
             });
           }
+
+          ecdhEnvelopeMeta = {
+            senderEcdhPubKey: myEcdh.publicKeyBase64,
+            recipientEcdhPubKey: latestPeerPub,
+            cryptoVersion: 'x25519-ecdh-v1'
+          };
         }
       }
 
@@ -2099,7 +2132,7 @@ export default function App() {
       };
 
       await emitWithAck('send-message', {
-        roomId: activeRoomId,
+        roomId,
         payload: messagePayload
       });
       return true;
@@ -2111,22 +2144,23 @@ export default function App() {
       addToast(errMsg, 'error');
       return false;
     }
-  };
+  }, [emitWithAck, resolvePeerEcdhPublicKey, addToast]);
 
   // Handle Delete Message (Instant local wipe + sync to peers)
-  const handleDeleteMessage = async (messageId) => {
-    if (!activeRoomId || !messageId) return;
+  const handleDeleteMessage = useCallback(async (messageId) => {
+    const roomId = activeRoomIdRef.current;
+    if (!roomId || !messageId) return;
 
     // 1. Immediately cancel active P2P transfer if applicable
     cancelFileTransfer?.(messageId, 'Deleted by user.');
 
     // 2. Immediately remove from local state so UI updates instantaneously
     setJoinedRooms((prev) => {
-      const roomData = prev[activeRoomId];
+      const roomData = prev[roomId];
       if (!roomData) return prev;
       return {
         ...prev,
-        [activeRoomId]: {
+        [roomId]: {
           ...roomData,
           messages: (roomData.messages || []).filter(
             (m) => m.id !== messageId && m.transferId !== messageId
@@ -2138,7 +2172,7 @@ export default function App() {
     // 3. Notify room & peers to delete
     try {
       await emitWithAck('delete-message', {
-        roomId: activeRoomId,
+        roomId,
         messageId
       });
       addToast('Message deleted.', 'info');
@@ -2146,16 +2180,17 @@ export default function App() {
       // Local deletion has already succeeded cleanly
       console.warn('[DeleteMessage] Network sync notice:', err.message);
     }
-  };
+  }, [cancelFileTransfer, emitWithAck, addToast]);
 
   // Handle Edit Message (E2EE edit & broadcast to peers)
-  const handleEditMessage = async (messageId, newPlaintext) => {
-    if (!activeRoomId || !messageId || !newPlaintext.trim()) return;
-    const roomData = joinedRooms[activeRoomId];
+  const handleEditMessage = useCallback(async (messageId, newPlaintext) => {
+    const roomId = activeRoomIdRef.current;
+    if (!roomId || !messageId || !newPlaintext.trim()) return;
+    const roomData = joinedRoomsRef.current[roomId];
     if (!roomData) return;
 
     try {
-      const key = roomData.key || getRoomKey(activeRoomId);
+      const key = roomData.key || getRoomKey(roomId);
       if (!key) {
         throw new Error('Encryption key is not available for this room.');
       }
@@ -2173,11 +2208,11 @@ export default function App() {
 
       // Update local state immediately
       setJoinedRooms((prev) => {
-        const r = prev[activeRoomId];
+        const r = prev[roomId];
         if (!r) return prev;
         return {
           ...prev,
-          [activeRoomId]: {
+          [roomId]: {
             ...r,
             messages: (r.messages || []).map((m) =>
               m.id === messageId
@@ -2189,7 +2224,7 @@ export default function App() {
       });
 
       await emitWithAck('edit-message', {
-        roomId: activeRoomId,
+        roomId,
         messageId,
         payload: { iv, ciphertext, clientTimestamp: Date.now() }
       });
@@ -2197,19 +2232,20 @@ export default function App() {
     } catch (err) {
       addToast(err.message || 'Error editing message.', 'error');
     }
-  };
+  }, [emitWithAck, addToast]);
 
   // Handle Direct Message (1-on-1 private E2EE chat)
-  const handleStartDirectMessage = async (targetUsername) => {
-    if (!username || !targetUsername || targetUsername.toLowerCase() === username.toLowerCase()) {
+  const handleStartDirectMessage = useCallback(async (targetUsername) => {
+    const currentUser = usernameRef.current;
+    if (!currentUser || !targetUsername || targetUsername.toLowerCase() === currentUser.toLowerCase()) {
       return;
     }
 
     // Deterministic DM room ID: e.g. "dm-alice-bob" (sorted alphabetically)
-    const sortedPair = [username.toLowerCase(), targetUsername.toLowerCase()].sort();
+    const sortedPair = [currentUser.toLowerCase(), targetUsername.toLowerCase()].sort();
     const dmRoomId = `dm-${sortedPair.join('-')}`;
 
-    if (joinedRooms[dmRoomId]) {
+    if (joinedRoomsRef.current[dmRoomId]) {
       setActiveRoomId(dmRoomId);
       if (window.innerWidth < 768) {
         window.history.pushState({ chatRoom: dmRoomId }, '');
@@ -2241,7 +2277,7 @@ export default function App() {
       // Join DM room on server (direct 2-person private room)
       const res = await emitWithAck('join-room', {
         roomId: dmRoomId,
-        username,
+        username: currentUser,
         inviteToken: null,
         isRejoin: true,
         isDirect: true,
@@ -2268,7 +2304,7 @@ export default function App() {
           base64Key,
           isDirect: true,
           users: res?.users || [
-            { socketId, username, ecdhPubKey: myEcdh.publicKeyBase64, isAdmin: true },
+            { socketId: socketIdRef.current, username: currentUser, ecdhPubKey: myEcdh.publicKeyBase64, isAdmin: true },
             { username: targetUsername, ecdhPubKey: peerPubKey, isAdmin: true }
           ],
           messages: [],
@@ -2289,23 +2325,31 @@ export default function App() {
     } catch (err) {
       addToast(err.message || 'Error opening direct message.', 'error');
     }
-  };
+  }, [resolvePeerEcdhPublicKey, emitWithAck, addToast]);
 
-  // Handle Typing notification
-  const handleTyping = (isTyping) => {
-    if (!activeRoomId || !socket) return;
-    socket.emit('typing', { roomId: activeRoomId, isTyping });
-  };
+  // Handle Typing notification (throttled outbound while continuous typing is in progress)
+  const handleTyping = useCallback((isTyping) => {
+    const roomId = activeRoomIdRef.current;
+    if (!roomId || !socket) return;
+    const now = Date.now();
+    const last = lastTypingEmitRef.current;
+    if (isTyping && last.roomId === roomId && last.isTyping && now - last.sentAt < 900) {
+      return;
+    }
+    lastTypingEmitRef.current = { roomId, isTyping: Boolean(isTyping), sentAt: now };
+    socket.emit('typing', { roomId, isTyping });
+  }, [socket]);
 
   // Handle Start / Join Call
-  const handleStartOrJoinCall = async (roomId = activeRoomId, isVideo = false) => {
+  const handleStartOrJoinCall = useCallback(async (roomId = activeRoomIdRef.current, isVideo = false) => {
     if (!roomId) return;
-    let roomData = joinedRooms[roomId];
+    let roomData = joinedRoomsRef.current[roomId];
+    const currentUser = usernameRef.current;
     if (!roomData && roomId.startsWith('dm-')) {
       const parts = roomId.slice(3).split('-');
-      const partner = parts.find((p) => p.toLowerCase() !== (username || '').toLowerCase()) || 'User';
+      const partner = parts.find((p) => p.toLowerCase() !== (currentUser || '').toLowerCase()) || 'User';
       await handleStartDirectMessage(partner);
-      roomData = joinedRooms[roomId];
+      roomData = joinedRoomsRef.current[roomId];
     }
     if (!roomData) return;
 
@@ -2314,7 +2358,7 @@ export default function App() {
       await startOrJoinCall({
         roomId,
         isVideo,
-        username,
+        username: currentUser,
         cryptoKey
       });
       setShowCallModal(true);
@@ -2323,32 +2367,91 @@ export default function App() {
     } catch (err) {
       addToast(err.message || 'Error connecting to call. Please grant microphone/camera permissions.', 'error');
     }
-  };
+  }, [handleStartDirectMessage, startOrJoinCall, addToast]);
 
   // Active room data
   const currentRoom = activeRoomId ? joinedRooms[activeRoomId] : null;
-  const currentRoomUsers = currentRoom?.users || [];
-  const currentRoomMessages = currentRoom?.messages || [];
+  const currentRoomUsers = currentRoom?.users || EMPTY_ARRAY;
+  const currentRoomMessages = currentRoom?.messages || EMPTY_ARRAY;
   const isDirectChat = Boolean(currentRoom?.isDirect || currentRoom?.info?.isDirect);
-  const currentRoomIsAdmin = Boolean(
-    isDirectChat ||
-    currentRoom?.isCreator ||
-    currentRoom?.info?.creatorSocketId === socketId ||
-    (currentRoomUsers.length <= 1 && currentRoomUsers.length > 0) ||
-    currentRoomUsers.some((u) =>
-      u && (
-        (socketId && u.socketId === socketId) ||
-        (username && u.username && u.username.toLowerCase() === username.toLowerCase())
-      ) && u.isAdmin
-    )
+  const currentRoomIsAdmin = useMemo(
+    () =>
+      Boolean(
+        isDirectChat ||
+          currentRoom?.isCreator ||
+          currentRoom?.info?.creatorSocketId === socketId ||
+          (currentRoomUsers.length <= 1 && currentRoomUsers.length > 0) ||
+          currentRoomUsers.some(
+            (u) =>
+              u &&
+              ((socketId && u.socketId === socketId) ||
+                (username && u.username && u.username.toLowerCase() === username.toLowerCase())) &&
+              u.isAdmin
+          )
+      ),
+    [isDirectChat, currentRoom?.isCreator, currentRoom?.info?.creatorSocketId, currentRoomUsers, socketId, username]
   );
 
   // Generate invite link for active room
-  const inviteLink = currentRoom
-    ? currentRoom.base64Key
-      ? buildInviteLink(activeRoomId, currentRoom.base64Key)
-      : `${window.location.origin}${window.location.pathname}#room=${activeRoomId}`
-    : '';
+  const inviteLink = useMemo(
+    () =>
+      currentRoom
+        ? currentRoom.base64Key
+          ? buildInviteLink(activeRoomId, currentRoom.base64Key)
+          : `${window.location.origin}${window.location.pathname}#room=${activeRoomId}`
+        : '',
+    [currentRoom, activeRoomId]
+  );
+
+  const handleOpenUsernameModal = useCallback(() => setShowUsernameModal(true), []);
+  const handleOpenOnboarding = useCallback(() => setShowOnboardingModal(true), []);
+  const handleToggleDarkMode = useCallback(() => setDarkMode((prev) => !prev), []);
+  const handleToggleSound = useCallback(() => setSoundEnabled((prev) => !prev), []);
+  const handleOpenCreateRoomModal = useCallback(() => setShowCreateModal(true), []);
+  const handleOpenAdminDashboard = useCallback(() => setShowAdminDashboard(true), []);
+  const handleOpenMembersModal = useCallback(() => setShowMembersModal(true), []);
+  const handleOpenInviteManager = useCallback(() => setShowInviteManagerModal(true), []);
+  const handleOpenDeviceSettings = useCallback(() => setShowDeviceSettingsModal(true), []);
+  const handleOpenCallModal = useCallback(() => {
+    setShowCallModal(true);
+    setIsCallModalMinimized(false);
+  }, []);
+  const handleSelectRoom = useCallback((id) => {
+    setActiveRoomId(id);
+    if (window.innerWidth < 768) {
+      window.history.pushState({ chatRoom: id }, '');
+    }
+    setJoinedRooms((prev) => {
+      const room = prev[id];
+      if (!room || !room.unreadCount) return prev;
+      return {
+        ...prev,
+        [id]: { ...room, unreadCount: 0 }
+      };
+    });
+  }, []);
+  const handleBackToSidebar = useCallback(() => {
+    setActiveRoomId(null);
+    if (window.innerWidth < 768 && window.history.state?.chatRoom) {
+      window.history.back();
+    }
+  }, []);
+  const handleLeaveCurrentRoom = useCallback(
+    () => handleLeaveRoom(activeRoomIdRef.current),
+    [handleLeaveRoom]
+  );
+  const handleDeleteCurrentRoom = useCallback(
+    () => handleDeleteRoom(activeRoomIdRef.current),
+    [handleDeleteRoom]
+  );
+  const handleKickCurrentRoomUser = useCallback(
+    (targetSocketId) => handleKickUser(activeRoomIdRef.current, targetSocketId),
+    [handleKickUser]
+  );
+  const handleStartCurrentRoomCall = useCallback(
+    (isVideo) => handleStartOrJoinCall(activeRoomIdRef.current, isVideo),
+    [handleStartOrJoinCall]
+  );
 
   // Handle mobile browser back button / swipe back gesture
   useEffect(() => {
@@ -2373,30 +2476,21 @@ export default function App() {
       <Sidebar
         username={username}
         currentSocketId={socketId}
-        onOpenUsernameModal={() => setShowUsernameModal(true)}
+        onOpenUsernameModal={handleOpenUsernameModal}
+        onOpenOnboarding={handleOpenOnboarding}
         darkMode={darkMode}
-        onToggleDarkMode={() => setDarkMode(!darkMode)}
+        onToggleDarkMode={handleToggleDarkMode}
         soundEnabled={soundEnabled}
-        onToggleSound={() => setSoundEnabled(!soundEnabled)}
+        onToggleSound={handleToggleSound}
         isConnected={isConnected}
         isServerless={isServerless}
         joinedRooms={joinedRooms}
         activeRoomId={activeRoomId}
-        onSelectRoom={(id) => {
-          setActiveRoomId(id);
-          if (window.innerWidth < 768) {
-            window.history.pushState({ chatRoom: id }, '');
-          }
-          // Clear unread badge
-          setJoinedRooms((prev) => ({
-            ...prev,
-            [id]: prev[id] ? { ...prev[id], unreadCount: 0 } : prev[id]
-          }));
-        }}
+        onSelectRoom={handleSelectRoom}
         publicRooms={publicRooms}
         onJoinPublicRoom={handleJoinPublicRoom}
-        onOpenCreateRoomModal={() => setShowCreateModal(true)}
-        onOpenAdminDashboard={() => setShowAdminDashboard(true)}
+        onOpenCreateRoomModal={handleOpenCreateRoomModal}
+        onOpenAdminDashboard={handleOpenAdminDashboard}
         onRefreshPublicRooms={handleRefreshPublicRooms}
         isMobileChatOpen={Boolean(activeRoomId)}
         mutedRooms={mutedRooms}
@@ -2419,36 +2513,28 @@ export default function App() {
         isUserBlocked={Boolean(currentRoom?.isDirect && blockedUsers.includes(currentRoom?.info?.targetUser))}
         isRoomMuted={Boolean(activeRoomId && mutedRooms.includes(activeRoomId))}
         onToggleMuteRoom={handleToggleMuteRoom}
-        onLeaveRoom={() => handleLeaveRoom(activeRoomId)}
-        onDeleteRoom={() => handleDeleteRoom(activeRoomId)}
-        onKickUser={(targetSocketId) => handleKickUser(activeRoomId, targetSocketId)}
-        onOpenMembersModal={() => setShowMembersModal(true)}
-        onOpenInviteManager={() => setShowInviteManagerModal(true)}
-        onBackToSidebar={() => {
-          setActiveRoomId(null);
-          if (window.innerWidth < 768 && window.history.state?.chatRoom) {
-            window.history.back();
-          }
-        }}
+        onLeaveRoom={handleLeaveCurrentRoom}
+        onDeleteRoom={handleDeleteCurrentRoom}
+        onKickUser={handleKickCurrentRoomUser}
+        onOpenMembersModal={handleOpenMembersModal}
+        onOpenInviteManager={handleOpenInviteManager}
+        onBackToSidebar={handleBackToSidebar}
         inviteLink={inviteLink}
         base64Key={currentRoom?.base64Key}
         emitWithAck={emitWithAck}
         addToast={addToast}
-        typingUsers={typingMap[activeRoomId] || []}
+        typingUsers={typingMap[activeRoomId] || EMPTY_ARRAY}
         onTyping={handleTyping}
         activeCall={currentRoom?.info?.activeCall}
         isInCurrentRoomCall={isInCall && callRoomId === activeRoomId}
-        onStartCall={(isVideo) => handleStartOrJoinCall(activeRoomId, isVideo)}
-        onOpenCallModal={() => {
-          setShowCallModal(true);
-          setIsCallModalMinimized(false);
-        }}
+        onStartCall={handleStartCurrentRoomCall}
+        onOpenCallModal={handleOpenCallModal}
         darkMode={darkMode}
-        onToggleDarkMode={() => setDarkMode(!darkMode)}
+        onToggleDarkMode={handleToggleDarkMode}
         soundEnabled={soundEnabled}
-        onToggleSound={() => setSoundEnabled(!soundEnabled)}
-        onOpenUsernameModal={() => setShowUsernameModal(true)}
-        onOpenDeviceSettings={() => setShowDeviceSettingsModal(true)}
+        onToggleSound={handleToggleSound}
+        onOpenUsernameModal={handleOpenUsernameModal}
+        onOpenDeviceSettings={handleOpenDeviceSettings}
         onSendP2PFile={handleSendP2PFile}
         p2pTransfers={p2pTransfers}
         onAcceptP2PFile={acceptFileTransfer}
@@ -2459,57 +2545,77 @@ export default function App() {
       />
 
       {/* Modals & Popups */}
-      <OnboardingModal
-        isOpen={showOnboardingModal}
-        onClose={() => {
-          setShowOnboardingModal(false);
-          localStorage.setItem('astra_onboarding_shown', 'true');
-        }}
-        username={username}
-      />
+      {showOnboardingModal && (
+        <React.Suspense fallback={null}>
+          <OnboardingModal
+            isOpen={showOnboardingModal}
+            onClose={() => {
+              setShowOnboardingModal(false);
+              localStorage.setItem('astra_onboarding_shown', 'true');
+            }}
+            username={username}
+          />
+        </React.Suspense>
+      )}
 
       <UsernameModal
         isOpen={showUsernameModal}
         currentUsername={username}
         onSave={handleSaveUsername}
         onClose={() => setShowUsernameModal(false)}
-        isInitial={!localStorage.getItem('telecrypt_username') && !sessionStorage.getItem('telecrypt_username')}
+        isInitial={!hasSavedUsername}
       />
 
-      <CreateRoomModal
-        isOpen={showCreateModal}
-        onClose={() => setShowCreateModal(false)}
-        onCreateRoom={handleCreateRoom}
-      />
+      {showCreateModal && (
+        <React.Suspense fallback={null}>
+          <CreateRoomModal
+            isOpen={showCreateModal}
+            onClose={() => setShowCreateModal(false)}
+            onCreateRoom={handleCreateRoom}
+          />
+        </React.Suspense>
+      )}
 
-      <RoomMembersModal
-        isOpen={showMembersModal}
-        onClose={() => setShowMembersModal(false)}
-        room={currentRoom?.info}
-        users={currentRoomUsers}
-        currentSocketId={socketId}
-        isAdmin={currentRoomIsAdmin}
-        onKickUser={handleKickUser}
-        onOpenInviteManager={() => setShowInviteManagerModal(true)}
-        inviteLink={inviteLink}
-      />
+      {showMembersModal && (
+        <React.Suspense fallback={null}>
+          <RoomMembersModal
+            isOpen={showMembersModal}
+            onClose={() => setShowMembersModal(false)}
+            room={currentRoom?.info}
+            users={currentRoomUsers}
+            currentSocketId={socketId}
+            isAdmin={currentRoomIsAdmin}
+            onKickUser={handleKickUser}
+            onOpenInviteManager={handleOpenInviteManager}
+            inviteLink={inviteLink}
+          />
+        </React.Suspense>
+      )}
 
-      <InviteManagerModal
-        isOpen={showInviteManagerModal}
-        onClose={() => setShowInviteManagerModal(false)}
-        room={currentRoom?.info}
-        base64Key={currentRoom?.base64Key}
-        isAdmin={currentRoomIsAdmin}
-        emitWithAck={emitWithAck}
-        addToast={addToast}
-      />
+      {showInviteManagerModal && (
+        <React.Suspense fallback={null}>
+          <InviteManagerModal
+            isOpen={showInviteManagerModal}
+            onClose={() => setShowInviteManagerModal(false)}
+            room={currentRoom?.info}
+            base64Key={currentRoom?.base64Key}
+            isAdmin={currentRoomIsAdmin}
+            emitWithAck={emitWithAck}
+            addToast={addToast}
+          />
+        </React.Suspense>
+      )}
 
-      <JoinRoomKeyModal
-        isOpen={Boolean(joinKeyRoom)}
-        onClose={() => setJoinKeyRoom(null)}
-        room={joinKeyRoom}
-        onConfirmKey={handleConfirmRoomKey}
-      />
+      {joinKeyRoom && (
+        <React.Suspense fallback={null}>
+          <JoinRoomKeyModal
+            isOpen={Boolean(joinKeyRoom)}
+            onClose={() => setJoinKeyRoom(null)}
+            room={joinKeyRoom}
+            onConfirmKey={handleConfirmRoomKey}
+          />
+        </React.Suspense>
+      )}
 
       {showAdminDashboard && (
         <React.Suspense fallback={null}>
@@ -2535,91 +2641,99 @@ export default function App() {
         </React.Suspense>
       )}
 
-      <DeviceSettingsModal
-        isOpen={showDeviceSettingsModal}
-        onClose={() => setShowDeviceSettingsModal(false)}
-        devices={devices}
-        selectedAudioDevice={selectedAudioDevice}
-        selectedVideoDevice={selectedVideoDevice}
-        onSelectAudioDevice={(id) => switchDevice('audioinput', id)}
-        onSelectVideoDevice={(id) => switchDevice('videoinput', id)}
-      />
+      {showDeviceSettingsModal && (
+        <React.Suspense fallback={null}>
+          <DeviceSettingsModal
+            isOpen={showDeviceSettingsModal}
+            onClose={() => setShowDeviceSettingsModal(false)}
+            devices={devices}
+            selectedAudioDevice={selectedAudioDevice}
+            selectedVideoDevice={selectedVideoDevice}
+            onSelectAudioDevice={(id) => switchDevice('audioinput', id)}
+            onSelectVideoDevice={(id) => switchDevice('videoinput', id)}
+          />
+        </React.Suspense>
+      )}
 
       {/* WebRTC Video Call Modal */}
-      <CallModal
-        isOpen={isInCall}
-        isMinimized={isCallModalMinimized || !showCallModal}
-        onToggleMinimize={() => {
-          if (!showCallModal) {
-            setShowCallModal(true);
-            setIsCallModalMinimized(false);
-          } else {
-            setIsCallModalMinimized(!isCallModalMinimized);
-          }
-        }}
-        roomName={joinedRooms[callRoomId]?.info?.name || 'Call'}
-        localStream={localStream}
-        remotePeers={remotePeers}
-        currentUsername={username}
-        isMuted={isMuted}
-        isVideoOn={isVideoOn}
-        isScreenSharing={isScreenSharing}
-        isSpeakingSelf={isSpeakingSelf}
-        isMediaE2EEActive={isMediaE2EEActive}
-        callDuration={callDuration}
-        onToggleAudio={toggleAudio}
-        onToggleVideo={toggleVideo}
-        onToggleScreenShare={toggleScreenShare}
-        onLeaveCall={() => {
-          const leavingRoomId = callRoomId;
-          leaveCall();
-          setShowCallModal(false);
-          setIsCallModalMinimized(false);
-          if (leavingRoomId) {
-            setJoinedRooms((prev) => {
-              const roomData = prev[leavingRoomId];
-              if (!roomData || !roomData.info?.activeCall) return prev;
-              const remaining = (roomData.info.activeCall.participants || []).filter(
-                (p) => p.socketId !== socketId && p.username !== username
-              );
-              const msgs = roomData.messages || [];
-              const lastMsg = msgs[msgs.length - 1];
-              const alreadyLoggedEnd = lastMsg?.isSystem && lastMsg?.text === '🔴 Call ended.';
-              return {
-                ...prev,
-                [leavingRoomId]: {
-                  ...roomData,
-                  info: {
-                    ...roomData.info,
-                    activeCall: remaining.length === 0
-                      ? null
-                      : {
-                          ...roomData.info.activeCall,
-                          participantCount: remaining.length,
-                          participants: remaining
-                        }
-                  },
-                  messages: remaining.length === 0 && !alreadyLoggedEnd
-                    ? [
-                        ...msgs,
-                        {
-                          id: `sys-call-end-${Date.now()}`,
-                          isSystem: true,
-                          text: '🔴 Call ended.'
-                        }
-                      ]
-                    : msgs
-                }
-              };
-            });
-          }
-        }}
-        devices={devices}
-        selectedAudioDevice={selectedAudioDevice}
-        selectedVideoDevice={selectedVideoDevice}
-        onSelectAudioDevice={(id) => switchDevice('audioinput', id)}
-        onSelectVideoDevice={(id) => switchDevice('videoinput', id)}
-      />
+      {isInCall && (
+        <React.Suspense fallback={null}>
+          <CallModal
+            isOpen={isInCall}
+            isMinimized={isCallModalMinimized || !showCallModal}
+            onToggleMinimize={() => {
+              if (!showCallModal) {
+                setShowCallModal(true);
+                setIsCallModalMinimized(false);
+              } else {
+                setIsCallModalMinimized(!isCallModalMinimized);
+              }
+            }}
+            roomName={joinedRooms[callRoomId]?.info?.name || 'Call'}
+            localStream={localStream}
+            remotePeers={remotePeers}
+            currentUsername={username}
+            isMuted={isMuted}
+            isVideoOn={isVideoOn}
+            isScreenSharing={isScreenSharing}
+            isSpeakingSelf={isSpeakingSelf}
+            isMediaE2EEActive={isMediaE2EEActive}
+            callDuration={callDuration}
+            onToggleAudio={toggleAudio}
+            onToggleVideo={toggleVideo}
+            onToggleScreenShare={toggleScreenShare}
+            onLeaveCall={() => {
+              const leavingRoomId = callRoomId;
+              leaveCall();
+              setShowCallModal(false);
+              setIsCallModalMinimized(false);
+              if (leavingRoomId) {
+                setJoinedRooms((prev) => {
+                  const roomData = prev[leavingRoomId];
+                  if (!roomData || !roomData.info?.activeCall) return prev;
+                  const remaining = (roomData.info.activeCall.participants || []).filter(
+                    (p) => p.socketId !== socketId && p.username !== username
+                  );
+                  const msgs = roomData.messages || [];
+                  const lastMsg = msgs[msgs.length - 1];
+                  const alreadyLoggedEnd = lastMsg?.isSystem && lastMsg?.text === '🔴 Call ended.';
+                  return {
+                    ...prev,
+                    [leavingRoomId]: {
+                      ...roomData,
+                      info: {
+                        ...roomData.info,
+                        activeCall: remaining.length === 0
+                          ? null
+                          : {
+                              ...roomData.info.activeCall,
+                              participantCount: remaining.length,
+                              participants: remaining
+                            }
+                      },
+                      messages: remaining.length === 0 && !alreadyLoggedEnd
+                        ? [
+                            ...msgs,
+                            {
+                              id: `sys-call-end-${Date.now()}`,
+                              isSystem: true,
+                              text: '🔴 Call ended.'
+                            }
+                          ]
+                        : msgs
+                    }
+                  };
+                });
+              }
+            }}
+            devices={devices}
+            selectedAudioDevice={selectedAudioDevice}
+            selectedVideoDevice={selectedVideoDevice}
+            onSelectAudioDevice={(id) => switchDevice('audioinput', id)}
+            onSelectVideoDevice={(id) => switchDevice('videoinput', id)}
+          />
+        </React.Suspense>
+      )}
     </div>
   );
 }

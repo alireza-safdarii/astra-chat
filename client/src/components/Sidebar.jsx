@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo, memo } from 'react';
 import {
   MessageSquare,
   Search,
@@ -20,14 +20,16 @@ import {
   BellOff,
   Bell,
   Send,
-  Download
+  Download,
+  HelpCircle
 } from 'lucide-react';
 import { getAvatarGradient, getInitials, getUsernameColor } from '../utils/helpers';
 
-export default function Sidebar({
+function Sidebar({
   username,
   currentSocketId,
   onOpenUsernameModal,
+  onOpenOnboarding,
   darkMode,
   onToggleDarkMode,
   soundEnabled,
@@ -116,37 +118,64 @@ export default function Sidebar({
     }
   };
 
-  // Group rooms vs Direct message rooms
-  const allRoomsList = Object.values(joinedRooms);
-  const groupRooms = allRoomsList.filter((r) => !r.info.isDirect);
-  const directRooms = allRoomsList.filter((r) => r.info.isDirect);
+  const normalizedQuery = searchQuery.trim().toLowerCase();
 
-  // All active chats sorted by most recent activity
-  const sortedAllRooms = [...allRoomsList].sort((a, b) => {
-    const lastA = a.messages?.[a.messages.length - 1]?.timestamp || a.info?.createdAt || 0;
-    const lastB = b.messages?.[b.messages.length - 1]?.timestamp || b.info?.createdAt || 0;
-    return lastB - lastA;
-  });
+  const {
+    allRoomsList,
+    groupRooms,
+    directRooms,
+    filteredAllRooms,
+    filteredGroupRooms,
+    filteredDirectRooms,
+    filteredPublicRooms,
+    unreadAllCount,
+    unreadGroupsCount,
+    unreadDirectCount
+  } = useMemo(() => {
+    const allList = Object.values(joinedRooms || {});
+    const groups = [];
+    const directs = [];
+    let unreadAll = 0;
+    let unreadGroups = 0;
+    let unreadDirect = 0;
 
-  const filteredAllRooms = sortedAllRooms.filter((r) =>
-    (r.info.name + (r.info.targetUser || '')).toLowerCase().includes(searchQuery.toLowerCase())
-  );
+    for (const r of allList) {
+      const unread = r.unreadCount || 0;
+      unreadAll += unread;
+      if (r.info.isDirect) {
+        directs.push(r);
+        unreadDirect += unread;
+      } else {
+        groups.push(r);
+        unreadGroups += unread;
+      }
+    }
 
-  const filteredGroupRooms = groupRooms.filter((r) =>
-    r.info.name.toLowerCase().includes(searchQuery.toLowerCase())
-  );
+    const sortedAll = [...allList].sort((a, b) => {
+      const lastA = a.messages?.[a.messages.length - 1]?.timestamp || a.info?.createdAt || 0;
+      const lastB = b.messages?.[b.messages.length - 1]?.timestamp || b.info?.createdAt || 0;
+      return lastB - lastA;
+    });
 
-  const filteredDirectRooms = directRooms.filter((r) =>
-    (r.info.name + (r.info.targetUser || '')).toLowerCase().includes(searchQuery.toLowerCase())
-  );
+    const matchesQuery = (r, includeTarget) =>
+      !normalizedQuery ||
+      (r.info.name + (includeTarget ? r.info.targetUser || '' : '')).toLowerCase().includes(normalizedQuery);
 
-  const filteredPublicRooms = publicRooms.filter((r) =>
-    r.name.toLowerCase().includes(searchQuery.toLowerCase())
-  );
-
-  const unreadAllCount = allRoomsList.reduce((acc, r) => acc + (r.unreadCount || 0), 0);
-  const unreadGroupsCount = groupRooms.reduce((acc, r) => acc + (r.unreadCount || 0), 0);
-  const unreadDirectCount = directRooms.reduce((acc, r) => acc + (r.unreadCount || 0), 0);
+    return {
+      allRoomsList: allList,
+      groupRooms: groups,
+      directRooms: directs,
+      filteredAllRooms: sortedAll.filter((r) => matchesQuery(r, true)),
+      filteredGroupRooms: groups.filter((r) => matchesQuery(r, false)),
+      filteredDirectRooms: directs.filter((r) => matchesQuery(r, true)),
+      filteredPublicRooms: !normalizedQuery
+        ? publicRooms
+        : publicRooms.filter((r) => r.name.toLowerCase().includes(normalizedQuery)),
+      unreadAllCount: unreadAll,
+      unreadGroupsCount: unreadGroups,
+      unreadDirectCount: unreadDirect
+    };
+  }, [joinedRooms, publicRooms, normalizedQuery]);
 
   const handleJoinClick = async (room) => {
     setJoiningRoomId(room.id);
@@ -365,6 +394,18 @@ export default function Sidebar({
                 title="Install Astra Chat App (PWA)"
               >
                 <Download className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            {/* Tutorial / Quick Guide */}
+            {onOpenOnboarding && (
+              <button
+                type="button"
+                onClick={onOpenOnboarding}
+                className="p-1 text-gray-500 hover:text-tg-blue dark:text-gray-400 dark:hover:text-tg-blue rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors active:scale-95"
+                title="Quick Guide & Tutorial"
+              >
+                <HelpCircle className="w-3.5 h-3.5" />
               </button>
             )}
 
@@ -638,3 +679,5 @@ export default function Sidebar({
     </div>
   );
 }
+
+export default memo(Sidebar);

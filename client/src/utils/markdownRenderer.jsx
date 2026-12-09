@@ -1,6 +1,12 @@
-import React, { useState } from 'react';
+import React, { useState, memo } from 'react';
 import { Copy, Check, ExternalLink } from 'lucide-react';
 import { copyToClipboard, getUsernameColor } from './helpers';
+
+const MENTION_EXTRACT_RE = /(?:^|[\s([{"'])@([a-zA-Z0-9_.-]{2,20})\b/g;
+const CODE_TOKEN_RE = /(\/\/.*$|#.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/gm;
+const INLINE_TOKEN_RE = /(`[^`\n]+`)|(https?:\/\/[^\s<>"'`]+)|(\*\*[^*\n]+?\*\*)|(~~[^~\n]+?~~)|(\*[^*\n]+?\*)|((?:^|[\s([{"'])@[a-zA-Z0-9_.-]{2,20}\b)/g;
+const BULLET_LINE_RE = /^\s*[-*]\s+(.+)$/;
+const FENCE_RE = /```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g;
 
 const CODE_KEYWORDS = new Set([
   'const', 'let', 'var', 'function', 'return', 'if', 'else', 'for', 'while', 'do', 'switch',
@@ -17,9 +23,9 @@ const CODE_KEYWORDS = new Set([
 export function extractMentionedUsernames(text) {
   if (!text || typeof text !== 'string') return [];
   const matches = new Set();
-  const re = /(?:^|[\s([{"'])@([a-zA-Z0-9_.-]{2,20})\b/g;
+  MENTION_EXTRACT_RE.lastIndex = 0;
   let m;
-  while ((m = re.exec(text)) !== null) {
+  while ((m = MENTION_EXTRACT_RE.exec(text)) !== null) {
     matches.add(m[1]);
   }
   return Array.from(matches);
@@ -66,12 +72,12 @@ export function renderHighlightedText(text, searchQuery, keyPrefix = 'hl') {
  */
 function highlightCodeLine(line, lineIdx) {
   const tokens = [];
-  const tokenRegex = /(\/\/.*$|#.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/gm;
+  CODE_TOKEN_RE.lastIndex = 0;
   let lastIndex = 0;
   let match;
   let t = 0;
 
-  while ((match = tokenRegex.exec(line)) !== null) {
+  while ((match = CODE_TOKEN_RE.exec(line)) !== null) {
     if (match.index > lastIndex) {
       tokens.push(line.slice(lastIndex, match.index));
     }
@@ -105,7 +111,7 @@ function highlightCodeLine(line, lineIdx) {
   return tokens.length > 0 ? tokens : line;
 }
 
-function CodeBlock({ language, code, isOwn }) {
+const CodeBlock = memo(function CodeBlock({ language, code, isOwn }) {
   const [copied, setCopied] = useState(false);
 
   const handleCopyCode = async (e) => {
@@ -154,7 +160,7 @@ function CodeBlock({ language, code, isOwn }) {
       </pre>
     </div>
   );
-}
+});
 
 /**
  * Strip balanced trailing sentence punctuation from a matched URL safely.
@@ -177,8 +183,8 @@ function renderInlineTokens(text, options, keyPrefix = 'in') {
   if (!text) return null;
   const { isOwn, currentUsername, searchQuery, onMentionClick } = options;
 
-  // Order matters: inline code -> safe links -> bold -> strikethrough -> italic -> @mentions
-  const tokenRe = /(`[^`\n]+`)|(https?:\/\/[^\s<>"'`]+)|(\*\*[^*\n]+?\*\*)|(~~[^~\n]+?~~)|(\*[^*\n]+?\*)|((?:^|[\s([{"'])@[a-zA-Z0-9_.-]{2,20}\b)/g;
+  // Fresh instance avoids corrupting lastIndex during recursive bold/italic/strike parsing
+  const tokenRe = new RegExp(INLINE_TOKEN_RE.source, 'g');
 
   const nodes = [];
   let lastIndex = 0;
@@ -319,7 +325,7 @@ function renderMarkdownBlock(blockText, options, blockKey) {
   };
 
   lines.forEach((line, idx) => {
-    const bulletMatch = line.match(/^\s*[-*]\s+(.+)$/);
+    const bulletMatch = line.match(BULLET_LINE_RE);
     if (bulletMatch) {
       listItems.push(
         <li key={`${blockKey}-li-${idx}`}>
@@ -360,7 +366,7 @@ function renderMarkdownBlock(blockText, options, blockKey) {
 /**
  * Full safe React Markdown + Linkify + Fenced Code + @Mention + Search Highlighter component.
  */
-export function RichMessageContent({
+export const RichMessageContent = memo(function RichMessageContent({
   text,
   isOwn = false,
   currentUsername = '',
@@ -370,14 +376,14 @@ export function RichMessageContent({
   if (!text) return null;
 
   const options = { isOwn, currentUsername, searchQuery, onMentionClick };
-  const fenceRegex = /```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g;
+  FENCE_RE.lastIndex = 0;
 
   const segments = [];
   let lastIndex = 0;
   let match;
   let segIdx = 0;
 
-  while ((match = fenceRegex.exec(text)) !== null) {
+  while ((match = FENCE_RE.exec(text)) !== null) {
     if (match.index > lastIndex) {
       const before = text.slice(lastIndex, match.index);
       segments.push(
@@ -398,4 +404,4 @@ export function RichMessageContent({
   }
 
   return <>{segments}</>;
-}
+});

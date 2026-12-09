@@ -12,10 +12,10 @@ export default defineConfig({
           if (norm.includes('/src/components/AdminDashboardModal')) {
             return 'chunk-admin';
           }
-          if (norm.includes('/src/components/ChatArea') || norm.includes('/src/components/Sidebar') || norm.includes('/src/components/MessageBubble') || norm.includes('/src/components/ChatSettingsModal')) {
+          if (norm.includes('/src/components/ChatArea') || norm.includes('/src/components/Sidebar') || norm.includes('/src/components/MessageBubble')) {
             return 'chunk-chat';
           }
-          if (norm.includes('/src/components/CallModal') || norm.includes('/src/components/InviteManagerModal') || norm.includes('/src/components/OnboardingModal')) {
+          if (norm.includes('/src/components/CallModal') || norm.includes('/src/components/InviteManagerModal') || norm.includes('/src/components/OnboardingModal') || norm.includes('/src/components/ChatSettingsModal')) {
             return 'chunk-modals';
           }
           if (norm.includes('/src/network/serverlessTransport')) {
@@ -28,7 +28,10 @@ export default defineConfig({
           if (norm.includes('/react/') || norm.includes('/react-dom/') || norm.includes('/scheduler/')) {
             return 'vendor-react';
           }
-          if (norm.includes('/@noble/') || norm.includes('/crypto-js/')) {
+          if (norm.includes('/crypto-js/')) {
+            return 'vendor-crypto-legacy';
+          }
+          if (norm.includes('/@noble/')) {
             return 'vendor-crypto';
           }
           if (norm.includes('/socket.io-client/') || norm.includes('/engine.io-client/')) {

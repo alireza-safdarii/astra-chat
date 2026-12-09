@@ -14,10 +14,23 @@
 import { gcm } from '@noble/ciphers/aes.js';
 import { x25519 } from '@noble/curves/ed25519.js';
 import { sha256 } from '@noble/hashes/sha2.js';
-import CryptoJS from 'crypto-js';
+
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+
+// Lazily load CryptoJS only on legacy HTTP / fallback decryption paths
+let _cryptoJsPromise = null;
+async function getCryptoJS() {
+  if (!_cryptoJsPromise) {
+    _cryptoJsPromise = import('crypto-js').then((mod) => mod.default || mod);
+  }
+  return _cryptoJsPromise;
+}
 
 // In-memory key store (Never persisted to disk or localStorage to prevent XSS exfiltration)
 const roomKeyStore = new Map();
+// Pairwise X25519 ECDH derived key cache: `${myPubB64}|${peerPubB64}|${contextId}` -> CryptoKey/fallback key
+const ecdhDerivedKeyCache = new Map();
 
 // Ephemeral session X25519 identity keypair in RAM (regenerated on wipe/logout)
 let sessionEcdhKeyPair = null;
@@ -58,15 +71,19 @@ export const isSecureContext = () => {
 };
 
 /**
- * ArrayBuffer / Uint8Array to Base64 string
+ * ArrayBuffer / Uint8Array to Base64 string using chunked conversion
  */
 export function bufferToBase64(buffer) {
-  const bytes = new Uint8Array(buffer);
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const CHUNK_SIZE = 0x8000;
+  if (bytes.byteLength <= CHUNK_SIZE) {
+    return btoa(String.fromCharCode(...bytes));
   }
-  return btoa(binary);
+  const chunks = [];
+  for (let i = 0; i < bytes.byteLength; i += CHUNK_SIZE) {
+    chunks.push(String.fromCharCode(...bytes.subarray(i, i + CHUNK_SIZE)));
+  }
+  return btoa(chunks.join(''));
 }
 
 /**
@@ -111,6 +128,7 @@ export async function generateRoomKey() {
   if (typeof window !== 'undefined' && window.crypto && window.crypto.getRandomValues) {
     window.crypto.getRandomValues(rawBytes);
   } else {
+    const CryptoJS = await getCryptoJS();
     const randomWords = CryptoJS.lib.WordArray.random(32);
     const b64 = CryptoJS.enc.Base64.stringify(randomWords);
     const buf = base64ToBuffer(b64);
@@ -205,16 +223,15 @@ export async function deriveKeyFromPassphrase(passphrase, roomId) {
 
   if (hasSubtleCrypto()) {
     try {
-      const enc = new TextEncoder();
       const keyMaterial = await window.crypto.subtle.importKey(
         'raw',
-        enc.encode(passphrase),
+        TEXT_ENCODER.encode(passphrase),
         { name: 'PBKDF2' },
         false,
         ['deriveKey']
       );
 
-      const salt = enc.encode(saltStr);
+      const salt = TEXT_ENCODER.encode(saltStr);
 
       const derivedKey = await window.crypto.subtle.deriveKey(
         {
@@ -242,6 +259,7 @@ export async function deriveKeyFromPassphrase(passphrase, roomId) {
   }
 
   // Fallback PBKDF2 using CryptoJS
+  const CryptoJS = await getCryptoJS();
   const derivedWords = CryptoJS.PBKDF2(passphrase, saltStr, {
     keySize: 256 / 32,
     iterations: 100000,
@@ -267,14 +285,14 @@ export async function encryptMessage(key, plaintext) {
     throw new Error('Encryption key is not available for this room.');
   }
 
-  const enc = new TextEncoder();
-  const encodedText = enc.encode(plaintext);
+  const encodedText = TEXT_ENCODER.encode(plaintext);
 
   // 12-byte IV for AES-GCM (NIST SP 800-38D standard) - CSPRNG guaranteed
   const iv = new Uint8Array(12);
   if (typeof window !== 'undefined' && window.crypto && window.crypto.getRandomValues) {
     window.crypto.getRandomValues(iv);
   } else {
+    const CryptoJS = await getCryptoJS();
     const randomWords = CryptoJS.lib.WordArray.random(12);
     const b64 = CryptoJS.enc.Base64.stringify(randomWords);
     const buf = base64ToBuffer(b64);
@@ -319,6 +337,7 @@ export async function encryptMessage(key, plaintext) {
   }
 
   // 3. Fallback CryptoJS AES-CBC if raw key cannot be extracted
+  const CryptoJS = await getCryptoJS();
   const base64Key = await exportKeyToBase64(key);
   const keyWords = CryptoJS.enc.Base64.parse(base64Key);
   const ivWords = CryptoJS.lib.WordArray.random(16);
@@ -332,6 +351,33 @@ export async function encryptMessage(key, plaintext) {
     iv: CryptoJS.enc.Base64.stringify(ivWords),
     ciphertext: 'fb:' + encrypted.ciphertext.toString(CryptoJS.enc.Base64)
   };
+}
+
+async function decryptLegacyCryptoJsCbc(key, ivBase64, ciphertextBase64) {
+  try {
+    const cleanCiphertext = ciphertextBase64.startsWith('fb:')
+      ? ciphertextBase64.slice(3)
+      : ciphertextBase64;
+    const base64Key = await exportKeyToBase64(key);
+    if (!base64Key) return null;
+    const CryptoJS = await getCryptoJS();
+    const keyWords = CryptoJS.enc.Base64.parse(base64Key);
+    const ivWords = CryptoJS.enc.Base64.parse(ivBase64);
+    const cipherParams = CryptoJS.lib.CipherParams.create({
+      ciphertext: CryptoJS.enc.Base64.parse(cleanCiphertext)
+    });
+
+    const decrypted = CryptoJS.AES.decrypt(cipherParams, keyWords, {
+      iv: ivWords,
+      mode: CryptoJS.mode.CBC,
+      padding: CryptoJS.pad.Pkcs7
+    });
+
+    const text = decrypted.toString(CryptoJS.enc.Utf8);
+    return text || null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -348,26 +394,8 @@ export async function decryptMessage(key, ivBase64, ciphertextBase64) {
 
   // Handle legacy fallback ciphertext
   if (isFallbackCiphertext) {
-    try {
-      const cleanCiphertext = ciphertextBase64.slice(3);
-      const base64Key = await exportKeyToBase64(key);
-      const keyWords = CryptoJS.enc.Base64.parse(base64Key);
-      const ivWords = CryptoJS.enc.Base64.parse(ivBase64);
-      const cipherParams = CryptoJS.lib.CipherParams.create({
-        ciphertext: CryptoJS.enc.Base64.parse(cleanCiphertext)
-      });
-
-      const decrypted = CryptoJS.AES.decrypt(cipherParams, keyWords, {
-        iv: ivWords,
-        mode: CryptoJS.mode.CBC,
-        padding: CryptoJS.pad.Pkcs7
-      });
-
-      const text = decrypted.toString(CryptoJS.enc.Utf8);
-      if (text) return text;
-    } catch (e) {
-      console.warn('Legacy fallback decrypt failed:', e);
-    }
+    const text = await decryptLegacyCryptoJsCbc(key, ivBase64, ciphertextBase64);
+    if (text) return text;
   }
 
   // 1. Native Web Crypto API path (AES-256-GCM)
@@ -392,8 +420,7 @@ export async function decryptMessage(key, ivBase64, ciphertextBase64) {
           ciphertext
         );
 
-        const dec = new TextDecoder();
-        return dec.decode(decryptedBuffer);
+        return TEXT_DECODER.decode(decryptedBuffer);
       }
     } catch (err) {
       // Native decrypt failed (e.g. tag mismatch or key context issue), try Noble fallback
@@ -410,8 +437,7 @@ export async function decryptMessage(key, ivBase64, ciphertextBase64) {
       const cipher = gcm(rawKeyBytes, iv);
       const decrypted = cipher.decrypt(ciphertext);
 
-      const dec = new TextDecoder();
-      const text = dec.decode(decrypted);
+      const text = TEXT_DECODER.decode(decrypted);
       if (text) return text;
     }
   } catch (err) {
@@ -419,27 +445,7 @@ export async function decryptMessage(key, ivBase64, ciphertextBase64) {
   }
 
   // 3. Last-resort CryptoJS decrypt in case message was encrypted in CBC without fb: prefix
-  try {
-    const base64Key = await exportKeyToBase64(key);
-    if (base64Key) {
-      const keyWords = CryptoJS.enc.Base64.parse(base64Key);
-      const ivWords = CryptoJS.enc.Base64.parse(ivBase64);
-      const cipherParams = CryptoJS.lib.CipherParams.create({
-        ciphertext: CryptoJS.enc.Base64.parse(ciphertextBase64.startsWith('fb:') ? ciphertextBase64.slice(3) : ciphertextBase64)
-      });
-
-      const decrypted = CryptoJS.AES.decrypt(cipherParams, keyWords, {
-        iv: ivWords,
-        mode: CryptoJS.mode.CBC,
-        padding: CryptoJS.pad.Pkcs7
-      });
-
-      const text = decrypted.toString(CryptoJS.enc.Utf8);
-      if (text) return text;
-    }
-  } catch (e) {}
-
-  return null;
+  return decryptLegacyCryptoJsCbc(key, ivBase64, ciphertextBase64);
 }
 
 /**
@@ -463,6 +469,7 @@ export function removeRoomKey(roomId) {
 
 export function clearAllRoomKeys() {
   roomKeyStore.clear();
+  ecdhDerivedKeyCache.clear();
   seenMessageIVs.clear();
   sessionEcdhKeyPair = null;
   trustedServerFingerprint = null;
@@ -489,29 +496,60 @@ export function getOrCreateSessionEcdhKeyPair() {
  */
 export function rotateSessionEcdhKeyPair() {
   sessionEcdhKeyPair = null;
+  ecdhDerivedKeyCache.clear();
   return getOrCreateSessionEcdhKeyPair();
 }
 
 /**
- * Import raw 32-byte key into CryptoKey (or universal pure-JS key fallback).
+ * Import raw 32-byte key into CryptoKey directly without Base64 roundtrips.
  */
 export async function importKeyFromRawBytes(rawBytes) {
   if (!rawBytes || rawBytes.length !== 32) {
     throw new Error('Expected 32-byte key material.');
   }
   const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
-  return importKeyFromBase64(bufferToBase64(bytes));
+  const base64Key = bufferToBase64(bytes);
+
+  if (hasSubtleCrypto()) {
+    try {
+      const key = await window.crypto.subtle.importKey(
+        'raw',
+        bytes,
+        { name: 'AES-GCM' },
+        true,
+        ['encrypt', 'decrypt']
+      );
+      key.rawBytes = bytes;
+      key.base64 = base64Key;
+      return key;
+    } catch (err) {
+      console.warn('Native importKeyFromRawBytes failed, using universal pure-JS key:', err);
+    }
+  }
+
+  return {
+    isFallback: true,
+    rawBytes: bytes,
+    base64: base64Key
+  };
 }
 
 /**
- * Derive a pairwise 256-bit AES-GCM key via X25519 ECDH + domain-separated SHA-256 KDF.
+ * Derive (and cache in RAM) a pairwise 256-bit AES-GCM key via X25519 ECDH + domain-separated SHA-256 KDF.
  */
 export async function deriveEcdhSharedAesKey(peerPublicKeyBase64, contextId = '') {
   if (!peerPublicKeyBase64 || typeof peerPublicKeyBase64 !== 'string') {
     throw new Error('Peer X25519 public key is required.');
   }
-  const { privateKey } = getOrCreateSessionEcdhKeyPair();
-  const peerPubBytes = base64ToBuffer(peerPublicKeyBase64.trim());
+  const normalizedPeerPub = peerPublicKeyBase64.trim();
+  const { privateKey, publicKeyBase64 } = getOrCreateSessionEcdhKeyPair();
+  const cacheKey = `${publicKeyBase64}|${normalizedPeerPub}|${contextId}`;
+  const cached = ecdhDerivedKeyCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const peerPubBytes = base64ToBuffer(normalizedPeerPub);
   if (peerPubBytes.length !== 32) {
     throw new Error('Invalid peer X25519 public key length.');
   }
@@ -521,13 +559,19 @@ export async function deriveEcdhSharedAesKey(peerPublicKeyBase64, contextId = ''
     throw new Error('Rejected degenerate X25519 shared secret.');
   }
 
-  const domainBytes = new TextEncoder().encode(`astra-x25519-dm-v1|${contextId}|`);
+  const domainBytes = TEXT_ENCODER.encode(`astra-x25519-dm-v1|${contextId}|`);
   const kdfInput = new Uint8Array(domainBytes.length + sharedSecret.length);
   kdfInput.set(domainBytes, 0);
   kdfInput.set(sharedSecret, domainBytes.length);
 
   const derivedBytes = sha256(kdfInput);
-  return importKeyFromRawBytes(derivedBytes);
+  const derivedKey = await importKeyFromRawBytes(derivedBytes);
+  if (ecdhDerivedKeyCache.size > 128) {
+    const oldestKey = ecdhDerivedKeyCache.keys().next().value;
+    ecdhDerivedKeyCache.delete(oldestKey);
+  }
+  ecdhDerivedKeyCache.set(cacheKey, derivedKey);
+  return derivedKey;
 }
 
 /**
@@ -536,7 +580,7 @@ export async function deriveEcdhSharedAesKey(peerPublicKeyBase64, contextId = ''
 export async function deriveMediaFrameKeyBytes(roomKey) {
   const rawKeyBytes = await extractRawKeyBytes(roomKey);
   if (!rawKeyBytes || rawKeyBytes.length !== 32) return null;
-  const domainBytes = new TextEncoder().encode('astra-webrtc-sframe-v1|');
+  const domainBytes = TEXT_ENCODER.encode('astra-webrtc-sframe-v1|');
   const kdfInput = new Uint8Array(domainBytes.length + rawKeyBytes.length);
   kdfInput.set(domainBytes, 0);
   kdfInput.set(rawKeyBytes, domainBytes.length);
@@ -573,7 +617,7 @@ export async function computeKeyFingerprint(keyOrBase64) {
 export function computePairSafetyNumber(pubKeyA, pubKeyB) {
   if (!pubKeyA || !pubKeyB) return null;
   const sorted = [pubKeyA.trim(), pubKeyB.trim()].sort();
-  const input = new TextEncoder().encode(`astra-safety-v1|${sorted[0]}|${sorted[1]}`);
+  const input = TEXT_ENCODER.encode(`astra-safety-v1|${sorted[0]}|${sorted[1]}`);
   const digest = sha256(input);
   const hex = Array.from(digest.slice(0, 8))
     .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
@@ -586,7 +630,7 @@ export function computePairSafetyNumber(pubKeyA, pubKeyB) {
  */
 export function sha256Hex(bytesOrString) {
   const data = typeof bytesOrString === 'string'
-    ? new TextEncoder().encode(bytesOrString)
+    ? TEXT_ENCODER.encode(bytesOrString)
     : bytesOrString;
   return Array.from(sha256(data))
     .map((b) => b.toString(16).padStart(2, '0'))
@@ -632,7 +676,7 @@ export async function verifyServerIdentityChallenge(response, expectedNonceHex) 
       ['verify']
     );
 
-    const payloadBytes = new TextEncoder().encode(
+    const payloadBytes = TEXT_ENCODER.encode(
       `astra-server-id|${expectedNonceHex}|${response.createdAt || 0}`
     );
     const sigBytes = base64ToBuffer(response.signatureBase64);

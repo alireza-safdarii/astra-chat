@@ -38,9 +38,9 @@ const roomManager = new RoomManager();
 
 // Admin Authentication & Cryptographic Hashing Engine (PBKDF2-SHA-512)
 const {
-  checkAdminKey,
-  loginAdmin,
-  updateAdminPassword,
+  checkAdminKeyAsync,
+  loginAdminAsync,
+  updateAdminPasswordAsync,
   isClientTroll
 } = require('./adminAuth');
 
@@ -63,7 +63,20 @@ const LOG_ENCRYPTION_KEY = crypto.randomBytes(32);
 
 // Ephemeral RSA-2048 Server Identity Keypair in RAM (rotated every 24h when idle, never saved to disk)
 let ephemeralServerIdentity = null;
+let ephemeralIdentityPromise = null;
 const SERVER_IDENTITY_TTL_MS = 24 * 60 * 60 * 1000;
+
+function formatServerIdentity(publicKey, privateKey) {
+  const spkiBase64 = publicKey.toString('base64');
+  const fingerprintHex = crypto.createHash('sha256').update(publicKey).digest('hex').slice(0, 32).toUpperCase();
+  const fingerprint = fingerprintHex.match(/.{1,4}/g).join('-');
+  return {
+    spkiBase64,
+    privateKeyPem: privateKey,
+    fingerprint,
+    createdAt: Date.now()
+  };
+}
 
 function getEphemeralServerIdentity() {
   const now = Date.now();
@@ -76,18 +89,42 @@ function getEphemeralServerIdentity() {
       publicKeyEncoding: { type: 'spki', format: 'der' },
       privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
     });
-    const spkiBase64 = publicKey.toString('base64');
-    const fingerprintHex = crypto.createHash('sha256').update(publicKey).digest('hex').slice(0, 32).toUpperCase();
-    const fingerprint = fingerprintHex.match(/.{1,4}/g).join('-');
-    ephemeralServerIdentity = {
-      spkiBase64,
-      privateKeyPem: privateKey,
-      fingerprint,
-      createdAt: now
-    };
+    ephemeralServerIdentity = formatServerIdentity(publicKey, privateKey);
   }
   return ephemeralServerIdentity;
 }
+
+function getEphemeralServerIdentityAsync() {
+  const now = Date.now();
+  if (
+    ephemeralServerIdentity &&
+    !(now - ephemeralServerIdentity.createdAt >= SERVER_IDENTITY_TTL_MS && roomManager.userSessions.size === 0)
+  ) {
+    return Promise.resolve(ephemeralServerIdentity);
+  }
+  if (!ephemeralIdentityPromise) {
+    ephemeralIdentityPromise = new Promise((resolve, reject) => {
+      crypto.generateKeyPair(
+        'rsa',
+        {
+          modulusLength: 2048,
+          publicKeyEncoding: { type: 'spki', format: 'der' },
+          privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+        },
+        (err, publicKey, privateKey) => {
+          ephemeralIdentityPromise = null;
+          if (err) return reject(err);
+          ephemeralServerIdentity = formatServerIdentity(publicKey, privateKey);
+          resolve(ephemeralServerIdentity);
+        }
+      );
+    });
+  }
+  return ephemeralIdentityPromise;
+}
+
+// Pre-warm ephemeral RSA identity asynchronously at startup without blocking the event loop
+void getEphemeralServerIdentityAsync().catch(() => {});
 
 function encryptLogPayload(payload) {
   const iv = crypto.randomBytes(12); // 96-bit CSPRNG GCM nonce
@@ -349,51 +386,59 @@ app.get('/api/rooms', (req, res) => {
 });
 
 // Admin Auth verification (tracks failed attempts; after 10 failed attempts, sends to honeypot troll page)
-app.post('/api/admin/auth', (req, res) => {
-  const { key } = req.body;
-  const clientIp = getClientIp(req);
-  const userAgent = req.headers['user-agent'] || 'Unknown Agent';
-  const result = loginAdmin(key, clientIp);
+app.post('/api/admin/auth', async (req, res) => {
+  try {
+    const { key } = req.body;
+    const clientIp = getClientIp(req);
+    const userAgent = req.headers['user-agent'] || 'Unknown Agent';
+    const result = await loginAdminAsync(key, clientIp);
 
-  if (result.isFake) {
-    logAdminError({
-      type: 'logical',
-      message: `Intruder triggered Honeypot Troll Page after 10 failed attempts from IP ${clientIp}`,
-      source: 'server',
-      context: { ip: clientIp, userAgent, actionTaken: 'DIVERTED_TO_HONEYPOT_CLOWN', attempts: result.attemptCount }
-    });
-    return res.json({
-      success: true,
-      isFake: true,
-      troll: true,
-      message: result.message
-    });
+    if (result.isFake) {
+      logAdminError({
+        type: 'logical',
+        message: `Intruder triggered Honeypot Troll Page after 10 failed attempts from IP ${clientIp}`,
+        source: 'server',
+        context: { ip: clientIp, userAgent, actionTaken: 'DIVERTED_TO_HONEYPOT_CLOWN', attempts: result.attemptCount }
+      });
+      return res.json({
+        success: true,
+        isFake: true,
+        troll: true,
+        message: result.message
+      });
+    }
+
+    if (!result.success) {
+      logAdminError({
+        type: 'logical',
+        message: `Failed admin login attempt: ${result.message}`,
+        source: 'server',
+        context: { ip: clientIp, userAgent, actionTaken: 'REJECTED_401', attempts: result.attemptCount }
+      });
+      return res.status(401).json(result);
+    }
+
+    return res.json(result);
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Internal authentication error.' });
   }
-
-  if (!result.success) {
-    logAdminError({
-      type: 'logical',
-      message: `Failed admin login attempt: ${result.message}`,
-      source: 'server',
-      context: { ip: clientIp, userAgent, actionTaken: 'REJECTED_401', attempts: result.attemptCount }
-    });
-    return res.status(401).json(result);
-  }
-
-  return res.json(result);
 });
 
 // Admin Password Update (PBKDF2-SHA-512)
-app.post('/api/admin/change-password', (req, res) => {
-  const { currentKey, newKey } = req.body;
-  if (!currentKey || !newKey) {
-    return res.status(400).json({ success: false, message: 'Current and new password are required.' });
+app.post('/api/admin/change-password', async (req, res) => {
+  try {
+    const { currentKey, newKey } = req.body;
+    if (!currentKey || !newKey) {
+      return res.status(400).json({ success: false, message: 'Current and new password are required.' });
+    }
+    const result = await updateAdminPasswordAsync(currentKey, newKey);
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+    return res.json(result);
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed updating password.' });
   }
-  const result = updateAdminPassword(currentKey, newKey);
-  if (!result.success) {
-    return res.status(400).json(result);
-  }
-  return res.json(result);
 });
 
 // Admin Log Error (from client)
@@ -425,9 +470,9 @@ app.post('/api/admin/log-error', (req, res) => {
 });
 
 // Admin Dashboard Metrics
-app.get('/api/admin/dashboard', (req, res) => {
+app.get('/api/admin/dashboard', async (req, res) => {
   const authHeader = req.headers['x-admin-key'] || req.query.key;
-  if (!checkAdminKey(authHeader)) {
+  if (!(await checkAdminKeyAsync(authHeader))) {
     return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Admin authentication required.' });
   }
 
@@ -503,9 +548,9 @@ app.get('/api/admin/dashboard', (req, res) => {
 });
 
 // Admin Raw Encrypted Logs Inspection Endpoint (Ciphertext Envelopes)
-app.get('/api/admin/logs/encrypted', (req, res) => {
+app.get('/api/admin/logs/encrypted', async (req, res) => {
   const authKey = req.headers['x-admin-key'] || req.query.key;
-  if (!checkAdminKey(authKey)) {
+  if (!(await checkAdminKeyAsync(authKey))) {
     return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Admin authentication required.' });
   }
   return res.json({
@@ -529,9 +574,9 @@ app.get('/api/admin/logs/encrypted', (req, res) => {
 });
 
 // Admin Clear Errors
-app.post('/api/admin/clear-errors', (req, res) => {
+app.post('/api/admin/clear-errors', async (req, res) => {
   const authKey = req.headers['x-admin-key'] || req.body?.key;
-  if (!checkAdminKey(authKey)) {
+  if (!(await checkAdminKeyAsync(authKey))) {
     return res.status(401).json({ error: 'UNAUTHORIZED' });
   }
   adminErrorLogs.length = 0;
@@ -644,10 +689,44 @@ setInterval(() => {
   }
 }, 5 * 60 * 1000);
 
-// Helper to broadcast lobby update
-const broadcastPublicRooms = () => {
-  io.emit('public-rooms-updated', roomManager.getPublicRooms());
+// Helper to coalesce and diff-broadcast lobby updates (avoids N-way burst amplification)
+let publicRoomsBroadcastTimer = null;
+let lastPublicRoomsSignature = '';
+
+const broadcastPublicRooms = (immediate = false) => {
+  const flush = () => {
+    publicRoomsBroadcastTimer = null;
+    const rooms = roomManager.getPublicRooms();
+    const signature = rooms
+      .map((r) => `${r.id}|${r.name}|${r.userCount}|${r.activeCall ? r.activeCall.participantCount : 0}`)
+      .join('\n');
+    if (signature === lastPublicRoomsSignature) {
+      return;
+    }
+    lastPublicRoomsSignature = signature;
+    io.emit('public-rooms-updated', rooms);
+  };
+
+  if (immediate) {
+    if (publicRoomsBroadcastTimer) {
+      clearTimeout(publicRoomsBroadcastTimer);
+      publicRoomsBroadcastTimer = null;
+    }
+    flush();
+    return;
+  }
+
+  if (!publicRoomsBroadcastTimer) {
+    publicRoomsBroadcastTimer = setTimeout(flush, 80);
+    if (publicRoomsBroadcastTimer.unref) publicRoomsBroadcastTimer.unref();
+  }
 };
+server.on('close', () => {
+  if (publicRoomsBroadcastTimer) {
+    clearTimeout(publicRoomsBroadcastTimer);
+    publicRoomsBroadcastTimer = null;
+  }
+});
 
 // Broadcast room and call cleanup notifications when a user session ends or expires
 const notifyRoomsAfterSessionCleanup = (affectedRooms = [], targetSocket = null) => {
@@ -715,13 +794,13 @@ io.on('connection', (socket) => {
   });
 
   // Challenge-Response Ephemeral Server RSA-2048 Identity Proof (Anti-MITM)
-  socket.on('server-identity-challenge', ({ nonce } = {}, callback) => {
+  socket.on('server-identity-challenge', async ({ nonce } = {}, callback) => {
     if (typeof callback !== 'function') return;
     if (!nonce || typeof nonce !== 'string' || nonce.length > 128) {
       return callback({ error: 'INVALID_NONCE', message: 'Valid challenge nonce required.' });
     }
     try {
-      const idPair = getEphemeralServerIdentity();
+      const idPair = await getEphemeralServerIdentityAsync();
       const message = `astra-server-id|${nonce}|${idPair.createdAt}`;
       const signer = crypto.createSign('RSA-SHA256');
       signer.update(message);
@@ -1058,11 +1137,12 @@ io.on('connection', (socket) => {
 
       recipientUsernames = Array.from(new Set(recipientUsernames));
 
-      for (const [sId, sess] of roomManager.userSessions.entries()) {
-        const u = (sess.username || '').trim().toLowerCase();
-        if (recipientUsernames.includes(u)) {
+      for (const recipientName of recipientUsernames) {
+        const matchedSocketIds = roomManager.getSocketIdsByUsername(recipientName);
+        for (const sId of matchedSocketIds) {
+          const sess = roomManager.getUserSession(sId);
           const targetSocket = io.sockets.sockets.get(sId);
-          if (targetSocket) {
+          if (targetSocket && sess) {
             targetSocket.join(roomChannel);
             sess.rooms.add(roomId);
             if (!room.users.has(sId)) {

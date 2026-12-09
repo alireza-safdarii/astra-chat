@@ -275,98 +275,100 @@ export function useP2PFileTransfer({ socket, username, addToast }) {
 
         let offset = 0;
         let isPaused = false;
+        let isPumping = false;
         let lastTime = Date.now();
         let lastBytes = 0;
 
-        // Flow-controlled chunk streaming loop
-        const readAndSend = () => {
-          if (!dc || dc.readyState !== 'open') return;
+        // Flow-controlled async chunk streaming loop (avoids per-chunk FileReader allocations)
+        const readAndSend = async () => {
+          if (isPumping || isPaused || conn?.isCanceled || !dc || dc.readyState !== 'open') {
+            return;
+          }
+          isPumping = true;
+          try {
+            while (offset < file.size) {
+              if (conn?.isCanceled || !dc || dc.readyState !== 'open') return;
 
-          while (offset < file.size) {
-            // BACKPRESSURE CHECK: If buffer exceeds high watermark, pause reading!
-            if (dc.bufferedAmount > BUFFER_HIGH_WATERMARK) {
-              isPaused = true;
-              return; // Wait for onbufferedamountlow event
-            }
+              // BACKPRESSURE CHECK: If buffer exceeds high watermark, pause reading!
+              if (dc.bufferedAmount > BUFFER_HIGH_WATERMARK) {
+                isPaused = true;
+                return; // Wait for onbufferedamountlow event
+              }
 
-            const slice = file.slice(offset, offset + CHUNK_SIZE);
-            const reader = new FileReader();
-
-            reader.onload = (e) => {
-              if (!dc || dc.readyState !== 'open') return;
+              const slice = file.slice(offset, offset + CHUNK_SIZE);
+              let buffer;
               try {
-                const buffer = e.target.result;
-                dc.send(buffer);
-                offset += buffer.byteLength;
-
-                const now = Date.now();
-                const elapsed = (now - lastTime) / 1000;
-                if (elapsed >= 0.25 || offset >= file.size) {
-                  const delta = offset - lastBytes;
-                  const speed = delta / (elapsed || 1);
-                  const remaining = Math.max(0, file.size - offset);
-                  const eta = speed > 0 ? Math.ceil(remaining / speed) : 0;
-                  lastTime = now;
-                  lastBytes = offset;
-
-                  updateTransfer(transferId, {
-                    status: offset >= file.size ? 'completed' : 'transferring',
-                    transferMode: 'p2p',
-                    progress: Math.min(100, Math.round((offset / file.size) * 100)),
-                    transferredBytes: offset,
-                    speed,
-                    etaSeconds: eta
-                  });
-                }
-
-                if (offset >= file.size) {
-                  // Send EOF signal
-                  console.log(`[P2P Sender] File "${file.name}" sent completely via P2P DataChannel.`);
-                  try {
-                    dc.send(JSON.stringify({ type: 'EOF', transferId }));
-                  } catch (e) {}
-
-                  updateTransfer(transferId, {
-                    status: 'completed',
-                    transferMode: 'p2p',
-                    progress: 100,
-                    transferredBytes: file.size,
-                    speed: 0,
-                    etaSeconds: 0
-                  });
-
-                  const transfer = transfersRef.current[transferId];
-                  if (transfer?.singleUse) {
-                    filesRef.current.delete(transferId);
-                  }
-                  if (conn) {
-                    conn.isFinished = true;
-                  }
-                  cleanupConnection(streamKey);
-                } else if (!isPaused) {
-                  readAndSend();
-                }
-              } catch (sendErr) {
-                console.error('[P2P Sender] Send error:', sendErr);
+                buffer = await slice.arrayBuffer();
+              } catch (readErr) {
+                console.error('[P2P Sender] Slice read error:', readErr);
                 updateTransfer(transferId, {
                   status: 'failed',
-                  errorMessage: sendErr.message || 'Error transmitting chunk.'
+                  errorMessage: 'Failed reading file slice.'
                 });
                 cleanupConnection(streamKey || transferId);
+                return;
               }
-            };
 
-            reader.onerror = (readErr) => {
-              console.error('[P2P Sender] FileReader error:', readErr);
-              updateTransfer(transferId, {
-                status: 'failed',
-                errorMessage: 'Failed reading file slice.'
-              });
-              cleanupConnection(streamKey || transferId);
-            };
+              if (conn?.isCanceled || !dc || dc.readyState !== 'open') return;
+              dc.send(buffer);
+              offset += buffer.byteLength;
 
-            reader.readAsArrayBuffer(slice);
-            return; // Exit loop, next chunk is driven by onload or onbufferedamountlow
+              const now = Date.now();
+              const elapsed = (now - lastTime) / 1000;
+              if (elapsed >= 0.25 || offset >= file.size) {
+                const delta = offset - lastBytes;
+                const speed = delta / (elapsed || 1);
+                const remaining = Math.max(0, file.size - offset);
+                const eta = speed > 0 ? Math.ceil(remaining / speed) : 0;
+                lastTime = now;
+                lastBytes = offset;
+
+                updateTransfer(transferId, {
+                  status: offset >= file.size ? 'completed' : 'transferring',
+                  transferMode: 'p2p',
+                  progress: Math.min(100, Math.round((offset / file.size) * 100)),
+                  transferredBytes: offset,
+                  speed,
+                  etaSeconds: eta
+                });
+              }
+
+              if (offset >= file.size) {
+                // Send EOF signal
+                console.log(`[P2P Sender] File "${file.name}" sent completely via P2P DataChannel.`);
+                try {
+                  dc.send(JSON.stringify({ type: 'EOF', transferId }));
+                } catch (e) {}
+
+                updateTransfer(transferId, {
+                  status: 'completed',
+                  transferMode: 'p2p',
+                  progress: 100,
+                  transferredBytes: file.size,
+                  speed: 0,
+                  etaSeconds: 0
+                });
+
+                const transfer = transfersRef.current[transferId];
+                if (transfer?.singleUse) {
+                  filesRef.current.delete(transferId);
+                }
+                if (conn) {
+                  conn.isFinished = true;
+                }
+                cleanupConnection(streamKey);
+                return;
+              }
+            }
+          } catch (sendErr) {
+            console.error('[P2P Sender] Send error:', sendErr);
+            updateTransfer(transferId, {
+              status: 'failed',
+              errorMessage: sendErr.message || 'Error transmitting chunk.'
+            });
+            cleanupConnection(streamKey || transferId);
+          } finally {
+            isPumping = false;
           }
         };
 

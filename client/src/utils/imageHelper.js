@@ -54,7 +54,6 @@ export function compressImageForE2EE(file, options = {}) {
 
         const dimSteps = [maxDimension, 800, 600, 440, 320];
         const qualitySteps = [0.85, 0.72, 0.58, 0.44, 0.32];
-        const mimeCandidates = ['image/webp', 'image/jpeg'];
 
         let bestDataUrl = '';
         let bestW = origW;
@@ -62,6 +61,11 @@ export function compressImageForE2EE(file, options = {}) {
 
         const canvas = document.createElement('canvas');
         const ctx = canvas.getContext('2d');
+        // Detect WebP encoder support once to skip redundant JPEG trial loops on modern browsers
+        canvas.width = 2;
+        canvas.height = 2;
+        const supportsWebp = canvas.toDataURL('image/webp', 0.8).startsWith('data:image/webp');
+        const mimeCandidates = supportsWebp ? ['image/webp'] : ['image/jpeg'];
 
         for (const dimCap of dimSteps) {
           const scale = Math.min(1, dimCap / Math.max(origW, origH));
@@ -74,9 +78,22 @@ export function compressImageForE2EE(file, options = {}) {
           ctx.drawImage(img, 0, 0, targetW, targetH);
 
           for (const mime of mimeCandidates) {
+            // Fast binary-search over qualitySteps if even lowest quality might or might not fit
+            const lowestCandidate = canvas.toDataURL(mime, qualitySteps[qualitySteps.length - 1]);
+            if (isSafeImageDataUrl(lowestCandidate) && (!bestDataUrl || lowestCandidate.length < bestDataUrl.length)) {
+              bestDataUrl = lowestCandidate;
+              bestW = targetW;
+              bestH = targetH;
+            }
+            if (!isSafeImageDataUrl(lowestCandidate) || lowestCandidate.length > maxDataUrlBytes) {
+              continue; // Skip higher qualities at this dimension when lowest quality already exceeds budget
+            }
+
+            // Lowest quality fits: pick the highest quality in qualitySteps that still stays under budget
             for (const q of qualitySteps) {
-              const candidate = canvas.toDataURL(mime, q);
-              // Some browsers return image/png when webp encoder is unavailable
+              const candidate = q === qualitySteps[qualitySteps.length - 1]
+                ? lowestCandidate
+                : canvas.toDataURL(mime, q);
               if (!isSafeImageDataUrl(candidate)) continue;
               if (!bestDataUrl || candidate.length < bestDataUrl.length) {
                 bestDataUrl = candidate;

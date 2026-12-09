@@ -8,8 +8,46 @@ class RoomManager {
     this.rooms = new Map();
     // userSessions: socketId -> { socketId, username, rooms: Set<roomId>, rateLimiter: { timestamps: [] } }
     this.userSessions = new Map();
+    // usernameIndex: lowerUsername -> Set<socketId> for O(1) lookup (DMs & ECDH key lookup)
+    this.usernameIndex = new Map();
     // disconnectTimers: `${roomId}:${username}` -> setTimeout handle (2-minute grace period)
     this.disconnectTimers = new Map();
+  }
+
+  _unindexSession(session) {
+    if (!session || !session.indexedUsername) return;
+    const set = this.usernameIndex.get(session.indexedUsername);
+    if (set) {
+      set.delete(session.socketId);
+      if (set.size === 0) {
+        this.usernameIndex.delete(session.indexedUsername);
+      }
+    }
+    session.indexedUsername = null;
+  }
+
+  _indexSessionUsername(session, username) {
+    if (!session) return;
+    const normalized = typeof username === 'string' && username !== 'Anonymous User'
+      ? username.trim().toLowerCase()
+      : '';
+    if (session.indexedUsername === normalized) return;
+    this._unindexSession(session);
+    if (!normalized) return;
+    let set = this.usernameIndex.get(normalized);
+    if (!set) {
+      set = new Set();
+      this.usernameIndex.set(normalized, set);
+    }
+    set.add(session.socketId);
+    session.indexedUsername = normalized;
+  }
+
+  /** Return all active socketIds currently registered for a username in O(1). */
+  getSocketIdsByUsername(username) {
+    if (!username || typeof username !== 'string') return [];
+    const set = this.usernameIndex.get(username.trim().toLowerCase());
+    return set ? Array.from(set) : [];
   }
 
   /**
@@ -41,16 +79,19 @@ class RoomManager {
         ecdhPubKey: safeEcdhPub,
         rooms: new Set(),
         rateLimiter: { timestamps: [] },
+        indexedUsername: null,
         createdAt: now,
         lastActivityAt: now
       };
       this.userSessions.set(socketId, session);
+      this._indexSessionUsername(session, session.username);
     } else {
       if (username) {
         session.username = username;
         if (username !== 'Anonymous User') {
           session.hasSetUsername = true;
         }
+        this._indexSessionUsername(session, username);
       }
       if (safeEcdhPub) {
         session.ecdhPubKey = safeEcdhPub;
@@ -77,13 +118,17 @@ class RoomManager {
       };
     }
 
-    for (const sess of this.userSessions.values()) {
-      if (sess.username && sess.username.trim().toLowerCase() === lower && sess.ecdhPubKey) {
-        return {
-          socketId: sess.socketId,
-          username: sess.username,
-          ecdhPubKey: sess.ecdhPubKey
-        };
+    const matchingSockets = this.usernameIndex.get(lower);
+    if (matchingSockets) {
+      for (const sId of matchingSockets) {
+        const sess = this.userSessions.get(sId);
+        if (sess && sess.ecdhPubKey) {
+          return {
+            socketId: sess.socketId,
+            username: sess.username,
+            ecdhPubKey: sess.ecdhPubKey
+          };
+        }
       }
     }
     return null;
@@ -118,6 +163,7 @@ class RoomManager {
       }
     }
 
+    this._unindexSession(session);
     this.userSessions.delete(socketId);
     return {
       success: true,
@@ -168,6 +214,7 @@ class RoomManager {
     session.username = trimmed;
     session.hasSetUsername = true;
     session.lastActivityAt = Date.now();
+    this._indexSessionUsername(session, trimmed);
     return { success: true, username: trimmed, ecdhPubKey: session.ecdhPubKey || null };
   }
 
@@ -305,6 +352,7 @@ class RoomManager {
 
       session.username = chosenUsername;
       session.rooms.add(roomId);
+      this._indexSessionUsername(session, chosenUsername);
 
       return {
         success: true,
@@ -361,13 +409,17 @@ class RoomManager {
     }
 
     // Check if username is already taken by ANOTHER user in this room (case-insensitive)
+    const lowerChosen = chosenUsername.toLowerCase();
     for (const [sId, existingU] of room.users.entries()) {
-      if (sId !== socketId && existingU.username.toLowerCase() === chosenUsername.toLowerCase()) {
+      if (sId !== socketId && existingU.username.toLowerCase() === lowerChosen) {
         if (room.isPublic) {
-          // In public rooms, never block entry! Auto-disambiguate username smoothly
-          let disambiguated = chosenUsername;
+          // In public rooms, never block entry! Auto-disambiguate username in O(N) using a Set
+          const existingNames = new Set();
+          for (const u of room.users.values()) {
+            existingNames.add(u.username.toLowerCase());
+          }
           let counter = 2;
-          while (Array.from(room.users.values()).some(u => u.username.toLowerCase() === `${chosenUsername}_${counter}`.toLowerCase())) {
+          while (existingNames.has(`${lowerChosen}_${counter}`)) {
             counter++;
           }
           chosenUsername = `${chosenUsername}_${counter}`;
@@ -382,6 +434,7 @@ class RoomManager {
     }
 
     session.username = chosenUsername;
+    this._indexSessionUsername(session, chosenUsername);
     const isFirstUser = room.users.size === 0;
     const isDirectChat = Boolean(room.isDirect);
     const isAdmin = isFirstUser || isDirectChat || room.creatorSocketId === socketId || Boolean(existingUser?.isAdmin);
@@ -746,10 +799,12 @@ class RoomManager {
           }
         }
       }, LIMITS.INACTIVITY_TIMEOUT_MS); // 30 minutes
+      if (timer.unref) timer.unref();
 
       this.disconnectTimers.set(timerKey, timer);
     }
 
+    this._unindexSession(session);
     this.userSessions.delete(socketId);
     return affectedRooms;
   }
@@ -790,16 +845,19 @@ class RoomManager {
     if (session) {
       session.lastActivityAt = now;
       const windowStart = now - RATE_LIMIT.WINDOW_MS;
-      session.rateLimiter.timestamps = session.rateLimiter.timestamps.filter(t => t > windowStart);
-      if (session.rateLimiter.timestamps.length >= RATE_LIMIT.MAX_MESSAGES) {
-        const retryAfterMs = Math.max(250, session.rateLimiter.timestamps[0] + RATE_LIMIT.WINDOW_MS - now);
+      const timestamps = session.rateLimiter.timestamps;
+      while (timestamps.length > 0 && timestamps[0] <= windowStart) {
+        timestamps.shift();
+      }
+      if (timestamps.length >= RATE_LIMIT.MAX_MESSAGES) {
+        const retryAfterMs = Math.max(250, timestamps[0] + RATE_LIMIT.WINDOW_MS - now);
         return {
           error: 'RATE_LIMITED',
           retryAfterMs,
           message: 'Anti-spam: Message rate limit exceeded (max 5 msgs / 3s). Please wait a few seconds before sending again.'
         };
       }
-      session.rateLimiter.timestamps.push(now);
+      timestamps.push(now);
     }
 
     // Validate payload envelope
