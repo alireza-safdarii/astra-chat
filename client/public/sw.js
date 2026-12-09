@@ -1,6 +1,6 @@
-const CACHE_VERSION = 'astra-pwa-v3';
+const CACHE_VERSION = 'astra-pwa-v4';
 const MAX_RUNTIME_CACHE_ENTRIES = 40;
-const NAV_NETWORK_TIMEOUT_MS = 2000;
+const NAV_NETWORK_TIMEOUT_MS = 4500;
 
 const APP_SHELL_ASSETS = [
   './',
@@ -96,11 +96,14 @@ self.addEventListener('fetch', (event) => {
     url.pathname.endsWith('.webmanifest');
 
   if (isStaticAsset) {
+    const expectsScriptOrStyle = url.pathname.endsWith('.js') || url.pathname.endsWith('.css');
     event.respondWith(
       caches.match(request).then((cached) => {
         if (cached) return cached;
         return fetch(request).then((response) => {
-          if (response && response.status === 200 && response.type === 'basic') {
+          const contentType = response?.headers?.get('content-type') || '';
+          const isHtmlMismatch = expectsScriptOrStyle && contentType.includes('text/html');
+          if (response && response.status === 200 && response.type === 'basic' && !isHtmlMismatch) {
             const copy = response.clone();
             caches.open(CACHE_VERSION)
               .then(async (cache) => {

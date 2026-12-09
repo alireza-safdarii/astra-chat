@@ -125,7 +125,7 @@ async function runTests() {
     assert(!statusBodyText.includes(fakeBotToken), 'Status endpoint must never leak bot token');
     assert(!statusBodyText.includes('123456'), 'Status endpoint must never leak chat ID');
 
-    // Valid CRITICAL security log forwards to Telegram immediately
+    // Valid CRITICAL security log forwards to Telegram immediately (sync fallback when no ctx)
     const logRes = await worker.fetch(
       new Request('https://chat.alirezasafdari.ir/api/admin/log-error', {
         method: 'POST',
@@ -146,6 +146,31 @@ async function runTests() {
     assert.strictEqual(logJson.success, true);
     assert.strictEqual(logJson.delivered, true);
     assert.strictEqual(workerTelegramCalls, 1);
+
+    // Non-blocking Cloudflare Worker path (with ctx.waitUntil) returns queued immediately
+    const waitPromises = [];
+    const asyncRes = await worker.fetch(
+      new Request('https://chat.alirezasafdari.ir/api/admin/log-error', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '192.0.2.12' },
+        body: JSON.stringify({
+          type: 'logical',
+          category: 'DECEPTION_HONEYPOT',
+          severity: 'CRITICAL',
+          message: 'Honeypot Triggered Async Verification',
+          source: 'client-edge'
+        })
+      }),
+      testEnv,
+      { waitUntil: (promise) => waitPromises.push(promise) }
+    );
+    const asyncJson = await asyncRes.json();
+    assert.strictEqual(asyncRes.status, 200);
+    assert.strictEqual(asyncJson.success, true);
+    assert.strictEqual(asyncJson.queued, true);
+    assert.strictEqual(waitPromises.length, 1);
+    await Promise.all(waitPromises);
+    assert.strictEqual(workerTelegramCalls, 2);
 
     // Oversized body (> 16 KB) rejected with 413
     const hugeRes = await worker.fetch(

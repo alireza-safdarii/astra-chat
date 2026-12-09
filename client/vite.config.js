@@ -15,7 +15,19 @@ export default defineConfig({
           if (norm.includes('/src/components/ChatArea') || norm.includes('/src/components/Sidebar') || norm.includes('/src/components/MessageBubble')) {
             return 'chunk-chat';
           }
-          if (norm.includes('/src/components/CallModal') || norm.includes('/src/components/InviteManagerModal') || norm.includes('/src/components/OnboardingModal') || norm.includes('/src/components/ChatSettingsModal')) {
+          if (
+            norm.includes('/src/components/CallModal') ||
+            norm.includes('/src/components/InviteManagerModal') ||
+            norm.includes('/src/components/OnboardingModal') ||
+            norm.includes('/src/components/ChatSettingsModal') ||
+            norm.includes('/src/components/CreateRoomModal') ||
+            norm.includes('/src/components/RoomMembersModal') ||
+            norm.includes('/src/components/JoinRoomKeyModal') ||
+            norm.includes('/src/components/DeviceSettingsModal') ||
+            norm.includes('/src/components/EmojiPicker') ||
+            norm.includes('/src/components/FileTransferModal') ||
+            norm.includes('/src/components/ImageLightboxModal')
+          ) {
             return 'chunk-modals';
           }
           if (norm.includes('/src/network/serverlessTransport')) {
@@ -27,9 +39,6 @@ export default defineConfig({
           if (!norm.includes('/node_modules/')) return;
           if (norm.includes('/react/') || norm.includes('/react-dom/') || norm.includes('/scheduler/')) {
             return 'vendor-react';
-          }
-          if (norm.includes('/crypto-js/')) {
-            return 'vendor-crypto-legacy';
           }
           if (norm.includes('/@noble/')) {
             return 'vendor-crypto';

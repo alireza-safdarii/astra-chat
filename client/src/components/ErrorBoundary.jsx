@@ -1,5 +1,6 @@
 import React from 'react';
 import { reportPanelTelemetry } from '../utils/telemetryReporter';
+import { clearClientCachesForRecovery } from '../utils/lazyWithRetry';
 
 export default class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -35,15 +36,17 @@ export default class ErrorBoundary extends React.Component {
     );
   }
 
-  handleReload = () => {
+  handleReload = async () => {
+    await clearClientCachesForRecovery();
     window.location.reload();
   };
 
-  handleResetState = () => {
+  handleResetState = async () => {
     try {
       sessionStorage.removeItem('telecrypt_active_room_id');
       sessionStorage.removeItem('astra_troll_mode');
       sessionStorage.removeItem('astra_failed_attempts');
+      await clearClientCachesForRecovery();
       window.location.reload();
     } catch (e) {
       window.location.reload();

@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect } from 'react';
 import {
   ArrowLeft,
   Shield,
@@ -35,10 +35,14 @@ import {
 import MessageBubble from './MessageBubble';
 import CallBanner from './CallBanner';
 import P2PFileTransferBubble from './P2PFileTransferBubble';
-const EmojiPicker = React.lazy(() => import('./EmojiPicker'));
-const ChatSettingsModal = React.lazy(() => import('./ChatSettingsModal'));
-const FileTransferModal = React.lazy(() => import('./FileTransferModal'));
-const ImageLightboxModal = React.lazy(() => import('./ImageLightboxModal'));
+import { lazyWithRetry, LazyOverlay } from '../utils/lazyWithRetry';
+const EmojiPicker = lazyWithRetry(() => import('./EmojiPicker'));
+const ChatSettingsModal = lazyWithRetry(() => import('./ChatSettingsModal'));
+const FileTransferModal = lazyWithRetry(() => import('./FileTransferModal'));
+const ImageLightboxModal = lazyWithRetry(() => import('./ImageLightboxModal'));
+
+const INITIAL_VISIBLE_MESSAGES = 60;
+const VISIBLE_WINDOW_STEP = 50;
 import { getAvatarGradient, getInitials, copyToClipboard, getUsernameColor, getFieldBorderClass } from '../utils/helpers';
 import {
   compressImageForE2EE,
@@ -117,6 +121,10 @@ function ChatArea({
   const [mentionState, setMentionState] = useState(null);
   const [mentionCursor, setMentionCursor] = useState(0);
 
+  // Windowed rendering count for smooth scrolling & faster room switches on long histories
+  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MESSAGES);
+  const pendingScrollAdjustRef = useRef(null);
+
   const messagesEndRef = useRef(null);
   const scrollContainerRef = useRef(null);
   const textareaRef = useRef(null);
@@ -133,8 +141,10 @@ function ChatArea({
     };
   }, []);
 
-  // Reset per-room transient composer/search UI when switching chats
+  // Reset per-room transient composer/search UI & message window when switching chats
   useEffect(() => {
+    setVisibleCount(INITIAL_VISIBLE_MESSAGES);
+    pendingScrollAdjustRef.current = null;
     setPendingImages([]);
     setPreviewImage(null);
     setShowSearch(false);
@@ -267,13 +277,72 @@ function ChatArea({
     }
   }, [normalizedSearchQuery, searchMatches.length]);
 
+  const startIdx = Math.max(0, (messages?.length || 0) - visibleCount);
+  const visibleMessages = React.useMemo(
+    () => (startIdx > 0 ? (messages || []).slice(startIdx) : messages || []),
+    [messages, startIdx]
+  );
+
+  // Preserve visual scroll offset when prepending earlier history window
+  useLayoutEffect(() => {
+    const prevDistFromBottom = pendingScrollAdjustRef.current;
+    if (prevDistFromBottom === null) return;
+    pendingScrollAdjustRef.current = null;
+    const container = scrollContainerRef.current;
+    if (container) {
+      container.scrollTop = Math.max(0, container.scrollHeight - prevDistFromBottom);
+    }
+  }, [visibleCount]);
+
+  // Expand window cleanly if an active search match lies above current slice
   useEffect(() => {
     if (!activeSearchMatchId) return;
+    const list = messages || [];
+    const idx = list.findIndex((m) => m && m.id === activeSearchMatchId);
+    if (idx >= 0 && idx < list.length - visibleCount) {
+      setVisibleCount(list.length - idx + 10);
+      return;
+    }
     const node = document.getElementById(`msg-wrap-${activeSearchMatchId}`);
     if (node && typeof node.scrollIntoView === 'function') {
       node.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
-  }, [activeSearchMatchId, searchMatchCursor]);
+  }, [activeSearchMatchId, searchMatchCursor, visibleCount, messages]);
+
+  const handleLoadEarlierMessages = React.useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (container) {
+      pendingScrollAdjustRef.current = container.scrollHeight - container.scrollTop;
+    }
+    setVisibleCount((prev) => prev + VISIBLE_WINDOW_STEP);
+  }, []);
+
+  const handleJumpToMessage = React.useCallback((targetId) => {
+    if (!targetId) return;
+    const list = messages || [];
+    const idx = list.findIndex((m) => m && m.id === targetId);
+    if (idx < 0) return;
+    if (idx < list.length - visibleCount) {
+      setVisibleCount(list.length - idx + 10);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const el = document.getElementById(`msg-${targetId}`);
+          if (el) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            el.classList.add('bg-blue-500/20');
+            setTimeout(() => el.classList.remove('bg-blue-500/20'), 1500);
+          }
+        });
+      });
+    } else {
+      const el = document.getElementById(`msg-${targetId}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.classList.add('bg-blue-500/20');
+        setTimeout(() => el.classList.remove('bg-blue-500/20'), 1500);
+      }
+    }
+  }, [messages, visibleCount]);
 
   const handleStepSearch = (direction) => {
     if (searchMatches.length === 0) return;
@@ -485,12 +554,16 @@ function ChatArea({
     }
   }, [messages?.length, showSearch]);
 
-  // Handle scroll detection
+  // Handle scroll detection & auto-load earlier message window near top
   const handleScroll = () => {
     if (!scrollContainerRef.current) return;
     const { scrollTop, scrollHeight, clientHeight } = scrollContainerRef.current;
     const isUp = scrollHeight - scrollTop - clientHeight > 120;
     setShowScrollDown(isUp);
+    if (startIdx > 0 && scrollTop < 100 && pendingScrollAdjustRef.current === null) {
+      pendingScrollAdjustRef.current = scrollHeight - scrollTop;
+      setVisibleCount((prev) => prev + VISIBLE_WINDOW_STEP);
+    }
   };
 
   // Handle text input change & typing trigger (defers textarea resize to animation frame)
@@ -1152,8 +1225,21 @@ function ChatArea({
           </div>
         )}
 
+        {/* Load Earlier Windowed History Pill */}
+        {startIdx > 0 && (
+          <div className="flex justify-center my-2 px-4">
+            <button
+              type="button"
+              onClick={handleLoadEarlierMessages}
+              className="px-3.5 py-1.5 rounded-full text-xs font-semibold bg-white/90 dark:bg-tg-dark-panel/90 text-tg-blue border border-gray-200 dark:border-gray-700 hover:border-tg-blue/50 shadow-sm transition-all active:scale-95"
+            >
+              Load {Math.min(VISIBLE_WINDOW_STEP, startIdx)} earlier messages ({startIdx} hidden)
+            </button>
+          </div>
+        )}
+
         {/* Message Bubbles & P2P File Transfers */}
-        {messages.map((msg) => {
+        {visibleMessages.map((msg) => {
           if (msg.isP2PFile) {
             const transfer = (p2pTransfers && p2pTransfers[msg.transferId]) || {
               transferId: msg.transferId,
@@ -1205,6 +1291,7 @@ function ChatArea({
                 onDelete={onDeleteMessage}
                 onStartDirectMessage={onStartDirectMessage}
                 onKickUser={onKickUser}
+                onJumpToMessage={handleJumpToMessage}
               />
             </div>
           );
@@ -1247,15 +1334,13 @@ function ChatArea({
       )}
 
       {/* Emoji Picker Popover */}
-      {showEmojiPicker && (
-        <React.Suspense fallback={null}>
-          <EmojiPicker
-            isOpen={showEmojiPicker}
-            onClose={() => setShowEmojiPicker(false)}
-            onSelectEmoji={handleSelectEmoji}
-          />
-        </React.Suspense>
-      )}
+      <LazyOverlay when={showEmojiPicker}>
+        <EmojiPicker
+          isOpen={showEmojiPicker}
+          onClose={() => setShowEmojiPicker(false)}
+          onSelectEmoji={handleSelectEmoji}
+        />
+      </LazyOverlay>
 
       {/* Message Composer Input Area */}
       <div className="p-2 sm:p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-white dark:bg-tg-dark-sidebar border-t border-gray-200 dark:border-tg-dark-border z-20 shrink-0 relative">
@@ -1507,66 +1592,60 @@ function ChatArea({
       </div>
 
       {/* Inline E2EE Image Lightbox Modal */}
-      {previewImage && (
-        <React.Suspense fallback={null}>
-          <ImageLightboxModal
-            image={previewImage}
-            onClose={() => setPreviewImage(null)}
-          />
-        </React.Suspense>
-      )}
+      <LazyOverlay when={previewImage}>
+        <ImageLightboxModal
+          image={previewImage}
+          onClose={() => setPreviewImage(null)}
+        />
+      </LazyOverlay>
 
       {/* File Transfer Scope Modal */}
-      {pendingFile && (
-        <React.Suspense fallback={null}>
-          <FileTransferModal
-            isOpen={Boolean(pendingFile)}
-            file={pendingFile}
-            roomUsers={users || []}
-            currentUsername={currentUsername}
-            isDirectChat={Boolean(room?.isDirect)}
-            defaultTargetUser={room?.isDirect ? (room?.targetUser || room?.info?.targetUser || (room?.id?.startsWith('dm-') ? room.id.slice(3).split('-').find(u => u.toLowerCase() !== (currentUsername || '').toLowerCase()) : null)) : null}
-            onConfirm={(options) => {
-              if (onSendP2PFile && pendingFile) {
-                onSendP2PFile(pendingFile, options);
-              }
-              setPendingFile(null);
-            }}
-            onClose={() => setPendingFile(null)}
-          />
-        </React.Suspense>
-      )}
+      <LazyOverlay when={pendingFile}>
+        <FileTransferModal
+          isOpen={Boolean(pendingFile)}
+          file={pendingFile}
+          roomUsers={users || []}
+          currentUsername={currentUsername}
+          isDirectChat={Boolean(room?.isDirect)}
+          defaultTargetUser={room?.isDirect ? (room?.targetUser || room?.info?.targetUser || (room?.id?.startsWith('dm-') ? room.id.slice(3).split('-').find(u => u.toLowerCase() !== (currentUsername || '').toLowerCase()) : null)) : null}
+          onConfirm={(options) => {
+            if (onSendP2PFile && pendingFile) {
+              onSendP2PFile(pendingFile, options);
+            }
+            setPendingFile(null);
+          }}
+          onClose={() => setPendingFile(null)}
+        />
+      </LazyOverlay>
 
       {/* Chat Settings & Info Modal */}
-      {showSettingsModal && (
-        <React.Suspense fallback={null}>
-          <ChatSettingsModal
-            isOpen={showSettingsModal}
-            onClose={() => setShowSettingsModal(false)}
-            room={room}
-            users={users}
-            currentUsername={currentUsername}
-            currentSocketId={currentSocketId}
-            isAdmin={isAdmin}
-            inviteLink={inviteLink}
-            base64Key={base64Key}
-            isRoomMuted={isRoomMuted}
-            onToggleMuteRoom={onToggleMuteRoom}
-            darkMode={darkMode}
-            onToggleDarkMode={onToggleDarkMode}
-            soundEnabled={soundEnabled}
-            onToggleSound={onToggleSound}
-            onOpenUsernameModal={onOpenUsernameModal}
-            onOpenDeviceSettings={onOpenDeviceSettings}
-            onLeaveRoom={onLeaveRoom}
-            onDeleteRoom={onDeleteRoom}
-            onKickUser={onKickUser}
-            emitWithAck={emitWithAck}
-            addToast={addToast}
-            serverIdentityStatus={serverIdentityStatus}
-          />
-        </React.Suspense>
-      )}
+      <LazyOverlay when={showSettingsModal}>
+        <ChatSettingsModal
+          isOpen={showSettingsModal}
+          onClose={() => setShowSettingsModal(false)}
+          room={room}
+          users={users}
+          currentUsername={currentUsername}
+          currentSocketId={currentSocketId}
+          isAdmin={isAdmin}
+          inviteLink={inviteLink}
+          base64Key={base64Key}
+          isRoomMuted={isRoomMuted}
+          onToggleMuteRoom={onToggleMuteRoom}
+          darkMode={darkMode}
+          onToggleDarkMode={onToggleDarkMode}
+          soundEnabled={soundEnabled}
+          onToggleSound={onToggleSound}
+          onOpenUsernameModal={onOpenUsernameModal}
+          onOpenDeviceSettings={onOpenDeviceSettings}
+          onLeaveRoom={onLeaveRoom}
+          onDeleteRoom={onDeleteRoom}
+          onKickUser={onKickUser}
+          emitWithAck={emitWithAck}
+          addToast={addToast}
+          serverIdentityStatus={serverIdentityStatus}
+        />
+      </LazyOverlay>
     </div>
   );
 }

@@ -12,6 +12,9 @@ const BUFFER_HIGH_WATERMARK = 1024 * 1024;
 // Low watermark threshold: 256 KB before resuming reader
 const BUFFER_LOW_WATERMARK = 256 * 1024;
 
+// Stream transfers >= 25 MB straight to disk via File System Access API when supported
+const STREAM_SAVE_THRESHOLD_BYTES = 25 * 1024 * 1024;
+
 // Dedicated WebRTC configuration for P2P DataChannel with reliable public STUN servers
 const P2P_RTC_CONFIGURATION = {
   iceServers: [
@@ -122,6 +125,12 @@ export function useP2PFileTransfer({ socket, username, addToast }) {
           conn.connectTimeout = null;
         }
         conn.isCanceled = true;
+        if (conn.writableStream && !conn.streamClosed) {
+          conn.streamClosed = true;
+          try {
+            conn.writableStream.abort().catch(() => {});
+          } catch {}
+        }
         try {
           if (conn.dc) {
             conn.dc.onopen = null;
@@ -437,6 +446,29 @@ export function useP2PFileTransfer({ socket, username, addToast }) {
         return;
       }
 
+      // Prompt Save-As stream picker synchronously in click gesture for large files (>= 25 MB)
+      let writableStream = null;
+      const expectedSize = transfer.fileMeta?.size || 0;
+      if (
+        expectedSize >= STREAM_SAVE_THRESHOLD_BYTES &&
+        typeof window !== 'undefined' &&
+        typeof window.showSaveFilePicker === 'function'
+      ) {
+        try {
+          const fileHandle = await window.showSaveFilePicker({
+            suggestedName: transfer.fileMeta?.name || 'download'
+          });
+          writableStream = await fileHandle.createWritable();
+        } catch (pickerErr) {
+          if (pickerErr?.name === 'AbortError') {
+            addToast?.('File save cancelled.', 'info');
+            return;
+          }
+          console.warn('[P2P Receiver] Streaming save fallback to Blob:', pickerErr?.message || pickerErr);
+          writableStream = null;
+        }
+      }
+
       updateTransfer(transferId, {
         status: 'connecting',
         transferMode: 'p2p',
@@ -449,6 +481,10 @@ export function useP2PFileTransfer({ socket, username, addToast }) {
         dc: null,
         iceQueue: [],
         receivedChunks: [],
+        writableStream,
+        writeChain: Promise.resolve(),
+        writeFailed: false,
+        streamClosed: false,
         receivedBytes: 0,
         lastTime: Date.now(),
         lastBytes: 0,
@@ -537,7 +573,7 @@ export function useP2PFileTransfer({ socket, username, addToast }) {
                 });
                 return;
               } else if (msg.type === 'EOF') {
-                finalizeFile(connState.receivedChunks, activeMeta, transferId);
+                finalizeFile(connState.receivedChunks, activeMeta, transferId, connState);
                 return;
               }
             } catch (jsonErr) {}
@@ -545,7 +581,26 @@ export function useP2PFileTransfer({ socket, username, addToast }) {
 
           // Binary Chunk (ArrayBuffer)
           if (e.data instanceof ArrayBuffer) {
-            connState.receivedChunks.push(e.data);
+            if (connState.writableStream) {
+              const chunk = e.data;
+              connState.writeChain = connState.writeChain
+                .then(() => {
+                  if (connState.isCanceled || connState.writeFailed || connState.streamClosed) return;
+                  return connState.writableStream.write(chunk);
+                })
+                .catch((writeErr) => {
+                  if (connState.writeFailed || connState.isCanceled) return;
+                  connState.writeFailed = true;
+                  console.error('[P2P Receiver] Disk stream write error:', writeErr);
+                  updateTransfer(transferId, {
+                    status: 'failed',
+                    errorMessage: 'Failed writing incoming file chunk to disk.'
+                  });
+                  cleanupConnection(transferId);
+                });
+            } else {
+              connState.receivedChunks.push(e.data);
+            }
             connState.receivedBytes += e.data.byteLength;
 
             const now = Date.now();
@@ -568,7 +623,7 @@ export function useP2PFileTransfer({ socket, username, addToast }) {
             }
 
             if (connState.receivedBytes >= activeMeta.size) {
-              finalizeFile(connState.receivedChunks, activeMeta, transferId);
+              finalizeFile(connState.receivedChunks, activeMeta, transferId, connState);
             }
           }
         };
@@ -602,9 +657,10 @@ export function useP2PFileTransfer({ socket, username, addToast }) {
     [socket, username, updateTransfer, cleanupConnection]
   );
 
-  // Helper to assemble chunks into Blob & trigger download (Idempotent: strictly runs once)
-  const finalizeFile = (chunks, fileMeta, transferId) => {
-    if (!chunks || chunks.length === 0) return;
+  // Helper to finalize streamed disk file or assemble Blob & trigger download (Idempotent: runs once)
+  const finalizeFile = async (chunks, fileMeta, transferId, connState = null) => {
+    const isDiskStream = Boolean(connState?.writableStream);
+    if (!isDiskStream && (!chunks || chunks.length === 0)) return;
     if (finalizedTransfersRef.current.has(transferId)) {
       console.log(`[P2P Receiver] Transfer ${transferId} already finalized. Ignoring duplicate trigger.`);
       return;
@@ -612,30 +668,48 @@ export function useP2PFileTransfer({ socket, username, addToast }) {
     finalizedTransfersRef.current.add(transferId);
 
     try {
-      const blob = new Blob(chunks, { type: fileMeta.type || 'application/octet-stream' });
-      revokeTransferUrl(transferId);
-      const downloadUrl = URL.createObjectURL(blob);
-      objectUrlsRef.current.set(transferId, downloadUrl);
+      if (isDiskStream) {
+        await connState.writeChain;
+        if (connState.writeFailed || connState.isCanceled) return;
+        if (!connState.streamClosed) {
+          connState.streamClosed = true;
+          await connState.writableStream.close();
+        }
+        updateTransfer(transferId, {
+          status: 'completed',
+          progress: 100,
+          transferredBytes: fileMeta.size,
+          speed: 0,
+          etaSeconds: 0
+        });
+        console.log(`[P2P Receiver] File "${fileMeta.name}" streamed directly to disk.`);
+        addToast?.(`P2P File "${fileMeta.name}" saved directly to disk!`, 'success');
+      } else {
+        const blob = new Blob(chunks, { type: fileMeta.type || 'application/octet-stream' });
+        revokeTransferUrl(transferId);
+        const downloadUrl = URL.createObjectURL(blob);
+        objectUrlsRef.current.set(transferId, downloadUrl);
 
-      updateTransfer(transferId, {
-        status: 'completed',
-        progress: 100,
-        transferredBytes: fileMeta.size,
-        speed: 0,
-        etaSeconds: 0,
-        downloadUrl
-      });
+        updateTransfer(transferId, {
+          status: 'completed',
+          progress: 100,
+          transferredBytes: fileMeta.size,
+          speed: 0,
+          etaSeconds: 0,
+          downloadUrl
+        });
 
-      console.log(`[P2P Receiver] File "${fileMeta.name}" successfully reassembled.`);
-      addToast?.(`P2P File "${fileMeta.name}" received successfully!`, 'success');
+        console.log(`[P2P Receiver] File "${fileMeta.name}" successfully reassembled.`);
+        addToast?.(`P2P File "${fileMeta.name}" received successfully!`, 'success');
 
-      // Auto trigger download once
-      const a = document.createElement('a');
-      a.href = downloadUrl;
-      a.download = fileMeta.name;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
+        // Auto trigger download once
+        const a = document.createElement('a');
+        a.href = downloadUrl;
+        a.download = fileMeta.name;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      }
 
       // Notify server of completion (for single-use tracking)
       socket.emit('file-transfer-completed', {
@@ -646,10 +720,10 @@ export function useP2PFileTransfer({ socket, username, addToast }) {
       // Clean up connection after 2 seconds
       setTimeout(() => cleanupConnection(transferId), 2000);
     } catch (err) {
-      console.error('[P2P Receiver] Error reassembling file:', err);
+      console.error('[P2P Receiver] Error finalizing file:', err);
       updateTransfer(transferId, {
         status: 'failed',
-        errorMessage: 'Failed to reassemble file in memory.'
+        errorMessage: isDiskStream ? 'Failed closing file stream on disk.' : 'Failed to reassemble file in memory.'
       });
     }
   };

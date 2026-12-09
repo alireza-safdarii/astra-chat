@@ -34,7 +34,8 @@ function MessageBubble({
   onEdit,
   onDelete,
   onStartDirectMessage,
-  onKickUser
+  onKickUser,
+  onJumpToMessage
 }) {
   const [copied, setCopied] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -205,6 +206,8 @@ function MessageBubble({
                 el.scrollIntoView({ behavior: 'smooth', block: 'center' });
                 el.classList.add('bg-blue-500/20');
                 setTimeout(() => el.classList.remove('bg-blue-500/20'), 1500);
+              } else {
+                onJumpToMessage?.(message.replyTo.id);
               }
             }}
             className={`mb-1.5 p-1.5 pl-2.5 rounded-lg border-l-2 cursor-pointer transition-colors ${

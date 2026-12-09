@@ -123,7 +123,7 @@ function jsonResponse(payload, status = 200) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     try {
@@ -177,20 +177,27 @@ export default {
           return jsonResponse({ success: true, delivered: false, reason: 'dedup_cooldown' }, 200);
         }
 
-        const delivery = await sendTelegramAlert(
-          {
-            botToken: env?.TELEGRAM_BOT_TOKEN,
-            chatId: env?.TELEGRAM_CHAT_ID,
-            expectedTokenSha256: env?.TELEGRAM_TOKEN_SHA256 || ''
-          },
-          payload,
-          {
-            runtime: 'cloudflare-worker',
-            host: request.headers.get('Host') || url.hostname,
-            clientIp,
-            country: request.cf?.country || ''
-          }
-        );
+        const alertMeta = {
+          runtime: 'cloudflare-worker',
+          host: request.headers.get('Host') || url.hostname,
+          clientIp,
+          country: request.cf?.country || ''
+        };
+        const alertSecrets = {
+          botToken: env?.TELEGRAM_BOT_TOKEN,
+          chatId: env?.TELEGRAM_CHAT_ID,
+          expectedTokenSha256: env?.TELEGRAM_TOKEN_SHA256 || ''
+        };
+
+        if (ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(sendTelegramAlert(alertSecrets, payload, alertMeta).catch(() => {}));
+          return jsonResponse({
+            success: true,
+            queued: true
+          });
+        }
+
+        const delivery = await sendTelegramAlert(alertSecrets, payload, alertMeta);
 
         return jsonResponse({
           success: true,

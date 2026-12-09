@@ -3,7 +3,7 @@
  * Standard: W3C WebRTC Encoded Transform / SFrame-inspired ChaCha20 Frame Cipher
  *
  * Uses @noble/ciphers/chacha20 synchronously in TransformStream with:
- * - Unencrypted RTP header prefix (1 byte audio / 10 bytes video) so jitter buffer & packetizer operate normally
+ * - 4-byte aligned unencrypted RTP header prefix (4 bytes audio / 12 bytes video) for fast 32-bit aligned XOR + jitter buffer operation
  * - 12-byte unique per-frame nonce (4B random stream salt + 8B monotonic frame counter)
  * - 2-byte trailer magic [0xA5, 0x5A] to detect E2EE-wrapped frames safely without breaking non-transform peers
  */
@@ -23,8 +23,9 @@ export const isEncodedTransformSupported = () => {
   );
 };
 
+// 4-byte aligned header preservation allows ChaCha20 destination slices to hit fast 32-bit word loops
 function getHeaderPreserveLength(kind) {
-  return kind === 'video' ? 10 : 1;
+  return kind === 'video' ? 12 : 4;
 }
 
 /**
@@ -58,6 +59,8 @@ export function setupSenderTransform(sender, controller, kind = 'audio') {
     if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
       window.crypto.getRandomValues(streamSalt);
     }
+    const nonce = new Uint8Array(12);
+    nonce.set(streamSalt, 0);
     let counter = 1;
     const headerKeep = getHeaderPreserveLength(kind || sender.track?.kind);
 
@@ -71,10 +74,9 @@ export function setupSenderTransform(sender, controller, kind = 'audio') {
 
         const src = new Uint8Array(encodedFrame.data);
         const keep = Math.min(headerKeep, src.length);
+        const bodyLen = src.length - keep;
         const body = src.subarray(keep);
 
-        const nonce = new Uint8Array(12);
-        nonce.set(streamSalt, 0);
         const seq = counter++;
         nonce[4] = (seq >>> 24) & 0xFF;
         nonce[5] = (seq >>> 16) & 0xFF;
@@ -82,11 +84,12 @@ export function setupSenderTransform(sender, controller, kind = 'audio') {
         nonce[7] = seq & 0xFF;
         nonce[8] = encodedFrame.type === 'key' ? 1 : 0;
 
-        const encryptedBody = chacha20(keyBytes, nonce, body);
-        const out = new Uint8Array(keep + encryptedBody.length + TRAILER_BYTES);
+        const out = new Uint8Array(keep + bodyLen + TRAILER_BYTES);
         if (keep > 0) out.set(src.subarray(0, keep), 0);
-        out.set(encryptedBody, keep);
-        out.set(nonce, keep + encryptedBody.length);
+        if (bodyLen > 0) {
+          chacha20(keyBytes, nonce, body, out.subarray(keep, keep + bodyLen));
+        }
+        out.set(nonce, keep + bodyLen);
         out[out.length - 2] = FRAME_MAGIC_0;
         out[out.length - 1] = FRAME_MAGIC_1;
 
@@ -142,11 +145,12 @@ export function setupReceiverTransform(receiver, controller, kind = 'audio') {
         const keep = Math.min(headerKeep, src.length - TRAILER_BYTES);
         const cipherBody = src.subarray(keep, src.length - TRAILER_BYTES);
         const nonce = src.subarray(src.length - TRAILER_BYTES, src.length - 2);
-        const decryptedBody = chacha20(keyBytes, nonce, cipherBody);
 
-        const out = new Uint8Array(keep + decryptedBody.length);
+        const out = new Uint8Array(keep + cipherBody.length);
         if (keep > 0) out.set(src.subarray(0, keep), 0);
-        out.set(decryptedBody, keep);
+        if (cipherBody.length > 0) {
+          chacha20(keyBytes, nonce, cipherBody, out.subarray(keep));
+        }
 
         encodedFrame.data = out.buffer;
         ctrl.enqueue(encodedFrame);

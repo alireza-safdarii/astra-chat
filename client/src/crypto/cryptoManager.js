@@ -14,17 +14,18 @@
 import { gcm } from '@noble/ciphers/aes.js';
 import { x25519 } from '@noble/curves/ed25519.js';
 import { sha256 } from '@noble/hashes/sha2.js';
+import { pbkdf2Async } from '@noble/hashes/pbkdf2.js';
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 
-// Lazily load CryptoJS only on legacy HTTP / fallback decryption paths
-let _cryptoJsPromise = null;
-async function getCryptoJS() {
-  if (!_cryptoJsPromise) {
-    _cryptoJsPromise = import('crypto-js').then((mod) => mod.default || mod);
+function fillRandomBytes(target) {
+  const cryptoObj = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
+  if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
+    cryptoObj.getRandomValues(target);
+    return target;
   }
-  return _cryptoJsPromise;
+  throw new Error('Cryptographically secure random generator is unavailable in this browser.');
 }
 
 // In-memory key store (Never persisted to disk or localStorage to prevent XSS exfiltration)
@@ -124,16 +125,7 @@ export async function generateRoomKey() {
   }
 
   // Universal cryptographically secure 256-bit random key generator
-  const rawBytes = new Uint8Array(32);
-  if (typeof window !== 'undefined' && window.crypto && window.crypto.getRandomValues) {
-    window.crypto.getRandomValues(rawBytes);
-  } else {
-    const CryptoJS = await getCryptoJS();
-    const randomWords = CryptoJS.lib.WordArray.random(32);
-    const b64 = CryptoJS.enc.Base64.stringify(randomWords);
-    const buf = base64ToBuffer(b64);
-    rawBytes.set(buf);
-  }
+  const rawBytes = fillRandomBytes(new Uint8Array(32));
 
   const base64Key = bufferToBase64(rawBytes);
   return {
@@ -258,16 +250,15 @@ export async function deriveKeyFromPassphrase(passphrase, roomId) {
     }
   }
 
-  // Fallback PBKDF2 using CryptoJS
-  const CryptoJS = await getCryptoJS();
-  const derivedWords = CryptoJS.PBKDF2(passphrase, saltStr, {
-    keySize: 256 / 32,
-    iterations: 100000,
-    hasher: CryptoJS.algo.SHA256
-  });
+  // Non-blocking pure-JS PBKDF2 fallback using @noble/hashes for insecure HTTP LAN contexts
+  const rawBytes = await pbkdf2Async(
+    sha256,
+    TEXT_ENCODER.encode(passphrase),
+    TEXT_ENCODER.encode(saltStr),
+    { c: 50000, dkLen: 32, asyncTick: 8 }
+  );
 
-  const base64Key = CryptoJS.enc.Base64.stringify(derivedWords);
-  const rawBytes = base64ToBuffer(base64Key);
+  const base64Key = bufferToBase64(rawBytes);
   return {
     isFallback: true,
     rawBytes,
@@ -288,16 +279,7 @@ export async function encryptMessage(key, plaintext) {
   const encodedText = TEXT_ENCODER.encode(plaintext);
 
   // 12-byte IV for AES-GCM (NIST SP 800-38D standard) - CSPRNG guaranteed
-  const iv = new Uint8Array(12);
-  if (typeof window !== 'undefined' && window.crypto && window.crypto.getRandomValues) {
-    window.crypto.getRandomValues(iv);
-  } else {
-    const CryptoJS = await getCryptoJS();
-    const randomWords = CryptoJS.lib.WordArray.random(12);
-    const b64 = CryptoJS.enc.Base64.stringify(randomWords);
-    const buf = base64ToBuffer(b64);
-    iv.set(buf.slice(0, 12));
-  }
+  const iv = fillRandomBytes(new Uint8Array(12));
 
   // 1. Native Web Crypto API path (AES-256-GCM)
   if (hasSubtleCrypto() && !key.isFallback && typeof key.type === 'string') {
@@ -324,78 +306,24 @@ export async function encryptMessage(key, plaintext) {
   // 2. Universal pure-JS AES-256-GCM using @noble/ciphers (100% standard GCM interoperable!)
   const rawKeyBytes = await extractRawKeyBytes(key);
   if (rawKeyBytes && rawKeyBytes.length === 32) {
-    try {
-      const cipher = gcm(rawKeyBytes, iv);
-      const encrypted = cipher.encrypt(encodedText);
-      return {
-        iv: bufferToBase64(iv),
-        ciphertext: bufferToBase64(encrypted)
-      };
-    } catch (e) {
-      console.warn('Noble AES-GCM encrypt failed:', e);
-    }
+    const cipher = gcm(rawKeyBytes, iv);
+    const encrypted = cipher.encrypt(encodedText);
+    return {
+      iv: bufferToBase64(iv),
+      ciphertext: bufferToBase64(encrypted)
+    };
   }
 
-  // 3. Fallback CryptoJS AES-CBC if raw key cannot be extracted
-  const CryptoJS = await getCryptoJS();
-  const base64Key = await exportKeyToBase64(key);
-  const keyWords = CryptoJS.enc.Base64.parse(base64Key);
-  const ivWords = CryptoJS.lib.WordArray.random(16);
-  const encrypted = CryptoJS.AES.encrypt(plaintext, keyWords, {
-    iv: ivWords,
-    mode: CryptoJS.mode.CBC,
-    padding: CryptoJS.pad.Pkcs7
-  });
-
-  return {
-    iv: CryptoJS.enc.Base64.stringify(ivWords),
-    ciphertext: 'fb:' + encrypted.ciphertext.toString(CryptoJS.enc.Base64)
-  };
-}
-
-async function decryptLegacyCryptoJsCbc(key, ivBase64, ciphertextBase64) {
-  try {
-    const cleanCiphertext = ciphertextBase64.startsWith('fb:')
-      ? ciphertextBase64.slice(3)
-      : ciphertextBase64;
-    const base64Key = await exportKeyToBase64(key);
-    if (!base64Key) return null;
-    const CryptoJS = await getCryptoJS();
-    const keyWords = CryptoJS.enc.Base64.parse(base64Key);
-    const ivWords = CryptoJS.enc.Base64.parse(ivBase64);
-    const cipherParams = CryptoJS.lib.CipherParams.create({
-      ciphertext: CryptoJS.enc.Base64.parse(cleanCiphertext)
-    });
-
-    const decrypted = CryptoJS.AES.decrypt(cipherParams, keyWords, {
-      iv: ivWords,
-      mode: CryptoJS.mode.CBC,
-      padding: CryptoJS.pad.Pkcs7
-    });
-
-    const text = decrypted.toString(CryptoJS.enc.Utf8);
-    return text || null;
-  } catch {
-    return null;
-  }
+  throw new Error('Could not extract valid 256-bit AES-GCM key material.');
 }
 
 /**
  * Decrypt ciphertext using AES-256-GCM
- * Returns plaintext string
- * Handles both native WebCrypto AES-GCM, noble-ciphers AES-GCM, and legacy fb: fallback
+ * Returns plaintext string or null on authentication tag mismatch.
  */
 export async function decryptMessage(key, ivBase64, ciphertextBase64) {
   if (!key) {
     throw new Error('Decryption key is missing.');
-  }
-
-  const isFallbackCiphertext = typeof ciphertextBase64 === 'string' && ciphertextBase64.startsWith('fb:');
-
-  // Handle legacy fallback ciphertext
-  if (isFallbackCiphertext) {
-    const text = await decryptLegacyCryptoJsCbc(key, ivBase64, ciphertextBase64);
-    if (text) return text;
   }
 
   // 1. Native Web Crypto API path (AES-256-GCM)
@@ -444,8 +372,7 @@ export async function decryptMessage(key, ivBase64, ciphertextBase64) {
     // noble decrypt failed
   }
 
-  // 3. Last-resort CryptoJS decrypt in case message was encrypted in CBC without fb: prefix
-  return decryptLegacyCryptoJsCbc(key, ivBase64, ciphertextBase64);
+  return null;
 }
 
 /**

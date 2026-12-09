@@ -1,27 +1,13 @@
-import React, { Suspense, lazy, useState, useEffect, useLayoutEffect, useCallback } from 'react';
+import React, { Suspense, useState, useEffect, useLayoutEffect, useCallback } from 'react';
 import ReactDOM from 'react-dom/client';
 import LandingPage from './components/LandingPage.jsx';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
 import { reportPanelTelemetry } from './utils/telemetryReporter.js';
+import { lazyWithRetry } from './utils/lazyWithRetry.jsx';
 import './index.css';
 
-const lazyWithRetry = (importer, retries = 3, delayMs = 600) =>
-  lazy(async () => {
-    let lastErr;
-    for (let attempt = 0; attempt <= retries; attempt++) {
-      try {
-        return await importer();
-      } catch (err) {
-        lastErr = err;
-        if (attempt < retries) {
-          await new Promise((r) => setTimeout(r, delayMs * (attempt + 1)));
-        }
-      }
-    }
-    throw lastErr;
-  });
-
-const App = lazyWithRetry(() => import('./App.jsx'), 3, 600);
+const loadAppModule = () => import('./App.jsx');
+const App = lazyWithRetry(loadAppModule, 3, 450);
 
 const reportEdgeError = (payload) => {
   reportPanelTelemetry(payload, { cooldownMs: 8000 });
@@ -116,6 +102,10 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator && window.loca
 function shouldOpenChatForLocation() {
   const { isAdminRoute, isInviteRoute, isExplicitChat } = getRouteFlags();
   return isAdminRoute || isInviteRoute || isExplicitChat;
+}
+
+if (typeof window !== 'undefined' && shouldOpenChatForLocation()) {
+  void loadAppModule().catch(() => {});
 }
 
 function RootRouter() {

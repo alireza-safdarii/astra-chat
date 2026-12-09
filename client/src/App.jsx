@@ -7,15 +7,16 @@ import ChatArea from './components/ChatArea';
 import UsernameModal from './components/UsernameModal';
 import InactivityBanner from './components/InactivityBanner';
 import Toast from './components/Toast';
+import { lazyWithRetry, LazyOverlay } from './utils/lazyWithRetry';
 
-const CreateRoomModal = React.lazy(() => import('./components/CreateRoomModal'));
-const RoomMembersModal = React.lazy(() => import('./components/RoomMembersModal'));
-const JoinRoomKeyModal = React.lazy(() => import('./components/JoinRoomKeyModal'));
-const CallModal = React.lazy(() => import('./components/CallModal'));
-const DeviceSettingsModal = React.lazy(() => import('./components/DeviceSettingsModal'));
-const InviteManagerModal = React.lazy(() => import('./components/InviteManagerModal'));
-const AdminDashboardModal = React.lazy(() => import('./components/AdminDashboardModal'));
-const OnboardingModal = React.lazy(() => import('./components/OnboardingModal'));
+const CreateRoomModal = lazyWithRetry(() => import('./components/CreateRoomModal'));
+const RoomMembersModal = lazyWithRetry(() => import('./components/RoomMembersModal'));
+const JoinRoomKeyModal = lazyWithRetry(() => import('./components/JoinRoomKeyModal'));
+const CallModal = lazyWithRetry(() => import('./components/CallModal'));
+const DeviceSettingsModal = lazyWithRetry(() => import('./components/DeviceSettingsModal'));
+const InviteManagerModal = lazyWithRetry(() => import('./components/InviteManagerModal'));
+const AdminDashboardModal = lazyWithRetry(() => import('./components/AdminDashboardModal'));
+const OnboardingModal = lazyWithRetry(() => import('./components/OnboardingModal'));
 import {
   setRoomKey,
   getRoomKey,
@@ -41,7 +42,8 @@ import {
   playNotificationSound,
   showBrowserNotification,
   requestNotificationPermission,
-  getUsernameColor
+  getUsernameColor,
+  isStaticEdgeHost
 } from './utils/helpers';
 import { isSafeImageDataUrl, MAX_INLINE_IMAGES_PER_MSG } from './utils/imageHelper';
 import { extractMentionedUsernames } from './utils/markdownRenderer';
@@ -972,7 +974,7 @@ export default function App() {
         // Fallback to REST endpoint
       }
       try {
-        if (window.location.hostname.endsWith('github.io')) return;
+        if (isStaticEdgeHost()) return;
         const res = await fetch('/api/rooms');
         if (!res.ok) return;
         const rooms = await res.json();
@@ -1857,7 +1859,7 @@ export default function App() {
       // Fallback to REST endpoint
     }
     try {
-      if (window.location.hostname.endsWith('github.io')) return;
+      if (isStaticEdgeHost()) return;
       const res = await fetch('/api/rooms');
       if (!res.ok) return;
       const rooms = await res.json();
@@ -2545,18 +2547,16 @@ export default function App() {
       />
 
       {/* Modals & Popups */}
-      {showOnboardingModal && (
-        <React.Suspense fallback={null}>
-          <OnboardingModal
-            isOpen={showOnboardingModal}
-            onClose={() => {
-              setShowOnboardingModal(false);
-              localStorage.setItem('astra_onboarding_shown', 'true');
-            }}
-            username={username}
-          />
-        </React.Suspense>
-      )}
+      <LazyOverlay when={showOnboardingModal}>
+        <OnboardingModal
+          isOpen={showOnboardingModal}
+          onClose={() => {
+            setShowOnboardingModal(false);
+            localStorage.setItem('astra_onboarding_shown', 'true');
+          }}
+          username={username}
+        />
+      </LazyOverlay>
 
       <UsernameModal
         isOpen={showUsernameModal}
@@ -2566,174 +2566,160 @@ export default function App() {
         isInitial={!hasSavedUsername}
       />
 
-      {showCreateModal && (
-        <React.Suspense fallback={null}>
-          <CreateRoomModal
-            isOpen={showCreateModal}
-            onClose={() => setShowCreateModal(false)}
-            onCreateRoom={handleCreateRoom}
-          />
-        </React.Suspense>
-      )}
+      <LazyOverlay when={showCreateModal}>
+        <CreateRoomModal
+          isOpen={showCreateModal}
+          onClose={() => setShowCreateModal(false)}
+          onCreateRoom={handleCreateRoom}
+        />
+      </LazyOverlay>
 
-      {showMembersModal && (
-        <React.Suspense fallback={null}>
-          <RoomMembersModal
-            isOpen={showMembersModal}
-            onClose={() => setShowMembersModal(false)}
-            room={currentRoom?.info}
-            users={currentRoomUsers}
-            currentSocketId={socketId}
-            isAdmin={currentRoomIsAdmin}
-            onKickUser={handleKickUser}
-            onOpenInviteManager={handleOpenInviteManager}
-            inviteLink={inviteLink}
-          />
-        </React.Suspense>
-      )}
+      <LazyOverlay when={showMembersModal}>
+        <RoomMembersModal
+          isOpen={showMembersModal}
+          onClose={() => setShowMembersModal(false)}
+          room={currentRoom?.info}
+          users={currentRoomUsers}
+          currentSocketId={socketId}
+          isAdmin={currentRoomIsAdmin}
+          onKickUser={handleKickUser}
+          onOpenInviteManager={handleOpenInviteManager}
+          inviteLink={inviteLink}
+        />
+      </LazyOverlay>
 
-      {showInviteManagerModal && (
-        <React.Suspense fallback={null}>
-          <InviteManagerModal
-            isOpen={showInviteManagerModal}
-            onClose={() => setShowInviteManagerModal(false)}
-            room={currentRoom?.info}
-            base64Key={currentRoom?.base64Key}
-            isAdmin={currentRoomIsAdmin}
-            emitWithAck={emitWithAck}
-            addToast={addToast}
-          />
-        </React.Suspense>
-      )}
+      <LazyOverlay when={showInviteManagerModal}>
+        <InviteManagerModal
+          isOpen={showInviteManagerModal}
+          onClose={() => setShowInviteManagerModal(false)}
+          room={currentRoom?.info}
+          base64Key={currentRoom?.base64Key}
+          isAdmin={currentRoomIsAdmin}
+          emitWithAck={emitWithAck}
+          addToast={addToast}
+        />
+      </LazyOverlay>
 
-      {joinKeyRoom && (
-        <React.Suspense fallback={null}>
-          <JoinRoomKeyModal
-            isOpen={Boolean(joinKeyRoom)}
-            onClose={() => setJoinKeyRoom(null)}
-            room={joinKeyRoom}
-            onConfirmKey={handleConfirmRoomKey}
-          />
-        </React.Suspense>
-      )}
+      <LazyOverlay when={joinKeyRoom}>
+        <JoinRoomKeyModal
+          isOpen={Boolean(joinKeyRoom)}
+          onClose={() => setJoinKeyRoom(null)}
+          room={joinKeyRoom}
+          onConfirmKey={handleConfirmRoomKey}
+        />
+      </LazyOverlay>
 
-      {showAdminDashboard && (
-        <React.Suspense fallback={null}>
-          <AdminDashboardModal
-            isOpen={showAdminDashboard}
-            joinedRooms={joinedRooms}
-            publicRooms={publicRooms}
-            currentUsername={username}
-            currentSocketId={socketId}
-            isServerless={isServerless}
-            onDeleteRoom={handleDeleteRoom}
-            onClose={() => {
-              setShowAdminDashboard(false);
-              const hash = (window.location.hash || '').toLowerCase();
-              const path = (window.location.pathname || '').toLowerCase().replace(/\/+$/, '');
-              if (hash === '#astravistababy' || hash === '#admin') {
-                window.history.replaceState(null, '', window.location.pathname || '/');
-              } else if (path === '/astravistababy' || path === '/admin') {
-                window.history.replaceState(null, '', '/');
-              }
-            }}
-          />
-        </React.Suspense>
-      )}
+      <LazyOverlay when={showAdminDashboard}>
+        <AdminDashboardModal
+          isOpen={showAdminDashboard}
+          joinedRooms={joinedRooms}
+          publicRooms={publicRooms}
+          currentUsername={username}
+          currentSocketId={socketId}
+          isServerless={isServerless}
+          onDeleteRoom={handleDeleteRoom}
+          onClose={() => {
+            setShowAdminDashboard(false);
+            const hash = (window.location.hash || '').toLowerCase();
+            const path = (window.location.pathname || '').toLowerCase().replace(/\/+$/, '');
+            if (hash === '#astravistababy' || hash === '#admin') {
+              window.history.replaceState(null, '', window.location.pathname || '/');
+            } else if (path === '/astravistababy' || path === '/admin') {
+              window.history.replaceState(null, '', '/');
+            }
+          }}
+        />
+      </LazyOverlay>
 
-      {showDeviceSettingsModal && (
-        <React.Suspense fallback={null}>
-          <DeviceSettingsModal
-            isOpen={showDeviceSettingsModal}
-            onClose={() => setShowDeviceSettingsModal(false)}
-            devices={devices}
-            selectedAudioDevice={selectedAudioDevice}
-            selectedVideoDevice={selectedVideoDevice}
-            onSelectAudioDevice={(id) => switchDevice('audioinput', id)}
-            onSelectVideoDevice={(id) => switchDevice('videoinput', id)}
-          />
-        </React.Suspense>
-      )}
+      <LazyOverlay when={showDeviceSettingsModal}>
+        <DeviceSettingsModal
+          isOpen={showDeviceSettingsModal}
+          onClose={() => setShowDeviceSettingsModal(false)}
+          devices={devices}
+          selectedAudioDevice={selectedAudioDevice}
+          selectedVideoDevice={selectedVideoDevice}
+          onSelectAudioDevice={(id) => switchDevice('audioinput', id)}
+          onSelectVideoDevice={(id) => switchDevice('videoinput', id)}
+        />
+      </LazyOverlay>
 
       {/* WebRTC Video Call Modal */}
-      {isInCall && (
-        <React.Suspense fallback={null}>
-          <CallModal
-            isOpen={isInCall}
-            isMinimized={isCallModalMinimized || !showCallModal}
-            onToggleMinimize={() => {
-              if (!showCallModal) {
-                setShowCallModal(true);
-                setIsCallModalMinimized(false);
-              } else {
-                setIsCallModalMinimized(!isCallModalMinimized);
-              }
-            }}
-            roomName={joinedRooms[callRoomId]?.info?.name || 'Call'}
-            localStream={localStream}
-            remotePeers={remotePeers}
-            currentUsername={username}
-            isMuted={isMuted}
-            isVideoOn={isVideoOn}
-            isScreenSharing={isScreenSharing}
-            isSpeakingSelf={isSpeakingSelf}
-            isMediaE2EEActive={isMediaE2EEActive}
-            callDuration={callDuration}
-            onToggleAudio={toggleAudio}
-            onToggleVideo={toggleVideo}
-            onToggleScreenShare={toggleScreenShare}
-            onLeaveCall={() => {
-              const leavingRoomId = callRoomId;
-              leaveCall();
-              setShowCallModal(false);
+      <LazyOverlay when={isInCall} resetKey={callRoomId || isInCall}>
+        <CallModal
+          isOpen={isInCall}
+          isMinimized={isCallModalMinimized || !showCallModal}
+          onToggleMinimize={() => {
+            if (!showCallModal) {
+              setShowCallModal(true);
               setIsCallModalMinimized(false);
-              if (leavingRoomId) {
-                setJoinedRooms((prev) => {
-                  const roomData = prev[leavingRoomId];
-                  if (!roomData || !roomData.info?.activeCall) return prev;
-                  const remaining = (roomData.info.activeCall.participants || []).filter(
-                    (p) => p.socketId !== socketId && p.username !== username
-                  );
-                  const msgs = roomData.messages || [];
-                  const lastMsg = msgs[msgs.length - 1];
-                  const alreadyLoggedEnd = lastMsg?.isSystem && lastMsg?.text === '🔴 Call ended.';
-                  return {
-                    ...prev,
-                    [leavingRoomId]: {
-                      ...roomData,
-                      info: {
-                        ...roomData.info,
-                        activeCall: remaining.length === 0
-                          ? null
-                          : {
-                              ...roomData.info.activeCall,
-                              participantCount: remaining.length,
-                              participants: remaining
-                            }
-                      },
-                      messages: remaining.length === 0 && !alreadyLoggedEnd
-                        ? [
-                            ...msgs,
-                            {
-                              id: `sys-call-end-${Date.now()}`,
-                              isSystem: true,
-                              text: '🔴 Call ended.'
-                            }
-                          ]
-                        : msgs
-                    }
-                  };
-                });
-              }
-            }}
-            devices={devices}
-            selectedAudioDevice={selectedAudioDevice}
-            selectedVideoDevice={selectedVideoDevice}
-            onSelectAudioDevice={(id) => switchDevice('audioinput', id)}
-            onSelectVideoDevice={(id) => switchDevice('videoinput', id)}
-          />
-        </React.Suspense>
-      )}
+            } else {
+              setIsCallModalMinimized(!isCallModalMinimized);
+            }
+          }}
+          roomName={joinedRooms[callRoomId]?.info?.name || 'Call'}
+          localStream={localStream}
+          remotePeers={remotePeers}
+          currentUsername={username}
+          isMuted={isMuted}
+          isVideoOn={isVideoOn}
+          isScreenSharing={isScreenSharing}
+          isSpeakingSelf={isSpeakingSelf}
+          isMediaE2EEActive={isMediaE2EEActive}
+          callDuration={callDuration}
+          onToggleAudio={toggleAudio}
+          onToggleVideo={toggleVideo}
+          onToggleScreenShare={toggleScreenShare}
+          onLeaveCall={() => {
+            const leavingRoomId = callRoomId;
+            leaveCall();
+            setShowCallModal(false);
+            setIsCallModalMinimized(false);
+            if (leavingRoomId) {
+              setJoinedRooms((prev) => {
+                const roomData = prev[leavingRoomId];
+                if (!roomData || !roomData.info?.activeCall) return prev;
+                const remaining = (roomData.info.activeCall.participants || []).filter(
+                  (p) => p.socketId !== socketId && p.username !== username
+                );
+                const msgs = roomData.messages || [];
+                const lastMsg = msgs[msgs.length - 1];
+                const alreadyLoggedEnd = lastMsg?.isSystem && lastMsg?.text === '🔴 Call ended.';
+                return {
+                  ...prev,
+                  [leavingRoomId]: {
+                    ...roomData,
+                    info: {
+                      ...roomData.info,
+                      activeCall: remaining.length === 0
+                        ? null
+                        : {
+                            ...roomData.info.activeCall,
+                            participantCount: remaining.length,
+                            participants: remaining
+                          }
+                    },
+                    messages: remaining.length === 0 && !alreadyLoggedEnd
+                      ? [
+                          ...msgs,
+                          {
+                            id: `sys-call-end-${Date.now()}`,
+                            isSystem: true,
+                            text: '🔴 Call ended.'
+                          }
+                        ]
+                      : msgs
+                  }
+                };
+              });
+            }
+          }}
+          devices={devices}
+          selectedAudioDevice={selectedAudioDevice}
+          selectedVideoDevice={selectedVideoDevice}
+          onSelectAudioDevice={(id) => switchDevice('audioinput', id)}
+          onSelectVideoDevice={(id) => switchDevice('videoinput', id)}
+        />
+      </LazyOverlay>
     </div>
   );
 }
